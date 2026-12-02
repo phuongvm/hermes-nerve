@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Mapping
 
+from ..paths import hermes_home
 from .models import RunIdentity, utc_now
 from .nerve import budget_criterion, estimate_task_budget
 from .runtime import settings
@@ -25,10 +27,25 @@ _CREW_BUDGET_RE = re.compile(
     r"^([+-]?\d[\d,_]*(?:\.\d+)?)\s*([km])?\b(?:\s*tokens?)?(?:\s*\(.*\))?\s*$",
     re.I,
 )
+_DEFAULT_BUDGET_FLOOR_TOKENS = 120_000
 _EXPLICIT_TASK_BUDGET_MAX_TOKENS = 10_000_000
+_NUMBERED_CLAUSE_START_RE = re.compile(r"(?:^|\s)\(1\)\s+")
 _NUMBERED_CLAUSE_SPLIT_RE = re.compile(r"(?:^|\s+)\(\d+\)\s+")
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+_ABS_OR_REL_ROOT_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|/|~[/\\]|\.{1,2}[/\\])")
 _WRITER_PROFILES = {"coder", "designer", "worker", "content", "researcher", "leader"}
 _CLOSER_PROFILES = {"reviewer", "qa", "verifier"}
+_ARTIFACT_EXTENSIONS = frozenset({
+    ".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".ps1", ".sh", ".bash", ".bat", ".cmd",
+    ".rs", ".go", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp", ".cs", ".rb", ".php", ".swift",
+    ".sql", ".toml", ".yaml", ".yml", ".json", ".jsonl", ".xml", ".md", ".rst", ".txt", ".html",
+    ".htm", ".css", ".scss", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".zip",
+    ".tar", ".gz", ".cfg", ".conf", ".ini", ".log", ".csv", ".tsv", ".sqlite", ".sqlite3", ".db",
+    ".exe", ".dll", ".so", ".dylib", ".lock",
+})
+_NON_PATH_PROSE_TOKENS = frozenset({
+    "none", "n/a", "-", "null", "yes/no", "pass/fail", "true/false", "read/write", "and/or",
+})
 
 
 @dataclass(frozen=True)
@@ -36,6 +53,236 @@ class _LocalAccept:
     value: str = "ACCEPT"
     confidence: float = 1.0
     receipt_id: str = "local-structured-dod"
+
+
+def strip_matched_outer_delimiters(raw: str) -> str:
+    """Iteratively peel pair-matched outer delimiters (`` `...` ``, ``"..."``, ``'...'``, ``**...**``).
+
+    Unbalanced trailing quotes (``pytest -k "foo or bar"``) and separate quoted spans
+    on the same line (``"C:/Program Files/.../pwsh.exe" -Command "exit 0"``) are preserved.
+    """
+    s = str(raw or "").strip()
+    while len(s) >= 2:
+        if len(s) >= 4 and s.startswith("**") and s.endswith("**") and "**" not in s[2:-2]:
+            s = s[2:-2].strip()
+            continue
+        first = s[0]
+        if first in {"`", '"', "'"} and s[-1] == first and first not in s[1:-1]:
+            s = s[1:-1].strip()
+            continue
+        break
+    return s
+
+
+def _strip_outer_bold_only(raw: str) -> str:
+    s = str(raw or "").strip()
+    while len(s) >= 4 and s.startswith("**") and s.endswith("**") and "**" not in s[2:-2]:
+        s = s[2:-2].strip()
+    return s
+
+
+def _split_outside_backticks(text: str, seps: set[str]) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    tick_len = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "`":
+            run = 1
+            while i + run < n and text[i + run] == "`":
+                run += 1
+            if tick_len == 0:
+                tick_len = run
+            elif run == tick_len:
+                tick_len = 0
+            buf.append(text[i : i + run])
+            i += run
+            continue
+        if tick_len == 0 and text[i] in seps:
+            piece = "".join(buf).strip()
+            if piece:
+                parts.append(piece)
+            buf = []
+            i += 1
+            continue
+        buf.append(text[i])
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _strip_trailing_parens_outside_backticks(text: str) -> str:
+    """Strip parenthetical notes `` (...)`` that precede ``,``, ``|``, or end-of-string outside backticks."""
+    out: list[str] = []
+    tick_len = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "`":
+            run = 1
+            while i + run < n and text[i + run] == "`":
+                run += 1
+            if tick_len == 0:
+                tick_len = run
+            elif run == tick_len:
+                tick_len = 0
+            out.append(text[i : i + run])
+            i += run
+            continue
+        if tick_len == 0 and text[i] == "(" and (i == 0 or text[i - 1].isspace()):
+            close = text.find(")", i + 1)
+            if close != -1 and "(" not in text[i + 1 : close] and "`" not in text[i + 1 : close]:
+                k = close + 1
+                while k < n and text[k].isspace():
+                    k += 1
+                if k == n or text[k] in {",", "|"}:
+                    while out and out[-1] in {" ", "\t"}:
+                        out.pop()
+                    i = close + 1
+                    continue
+        out.append(text[i])
+        i += 1
+    return "".join(out).strip()
+
+
+def split_done_when_clauses(raw: str) -> list[str]:
+    """Split ``Done when:`` into clauses: numbered ``(1) ...`` first, else ``;`` outside backticks."""
+    cleaned = _strip_outer_bold_only(raw)
+    if not cleaned or cleaned.lower() in {"none", "n/a", "-"}:
+        return []
+    if _NUMBERED_CLAUSE_START_RE.search(cleaned):
+        numbered = [p.strip().rstrip(";").strip() for p in _NUMBERED_CLAUSE_SPLIT_RE.split(cleaned) if p.strip()]
+        if numbered:
+            return [p for p in numbered if p]
+    return [p.strip().rstrip(";").strip() for p in _split_outside_backticks(cleaned, {";"}) if p.strip().rstrip(";").strip()]
+
+
+def _has_recognized_artifact_ext(token: str) -> bool:
+    leaf = re.split(r"[/\\]", token.rstrip("/\\"))[-1]
+    if "." not in leaf or leaf.startswith(".") and leaf.count(".") == 1:
+        return False
+    ext = "." + leaf.rsplit(".", 1)[-1].lower()
+    return ext in _ARTIFACT_EXTENSIONS
+
+
+def _is_concrete_artifact_path(token: str, *, was_delimited: bool = False) -> bool:
+    low = token.lower()
+    if not token or low in _NON_PATH_PROSE_TOKENS or _URL_SCHEME_RE.match(token):
+        return False
+    if any(ch in token for ch in ("\r", "\n", "\0", "?", "*", "<", ">", '"')):
+        return False
+    has_sep = "/" in token or "\\" in token
+    has_ext = _has_recognized_artifact_ext(token)
+    is_dir_slash = token.endswith(("/", "\\"))
+    if any(ch.isspace() for ch in token):
+        return bool(
+            (was_delimited or _ABS_OR_REL_ROOT_RE.match(token))
+            and has_sep
+            and (has_ext or is_dir_slash)
+        )
+    return bool(has_sep or has_ext)
+
+
+def parse_crew_artifact_paths(raw: str) -> tuple[list[str], list[str]]:
+    """Separate Crew ``Artifact:`` into ``(concrete_paths, advisory_notes)``."""
+    cleaned = _strip_outer_bold_only(raw)
+    if not cleaned or cleaned.lower() in {"none", "n/a", "-"}:
+        return [], []
+    stripped_notes = _strip_trailing_parens_outside_backticks(cleaned)
+    raw_tokens = _split_outside_backticks(stripped_notes, {",", "|"})
+    concrete: list[str] = []
+    advisory: list[str] = []
+    for raw_tok in raw_tokens:
+        s_raw = raw_tok.strip()
+        if not s_raw:
+            continue
+        was_delimited = len(s_raw) >= 2 and s_raw[0] in {"`", '"', "'"} and s_raw[-1] == s_raw[0]
+        tok = strip_matched_outer_delimiters(s_raw)
+        tok = strip_matched_outer_delimiters(_strip_trailing_parens_outside_backticks(tok))
+        if not tok or tok.lower() in {"none", "n/a", "-", "null"}:
+            continue
+        if _is_concrete_artifact_path(tok, was_delimited=was_delimited):
+            if tok not in concrete:
+                concrete.append(tok)
+        else:
+            advisory.append(tok)
+    return concrete, advisory
+
+
+def _read_crew_yaml_scalars(config_path: Path) -> dict[str, str]:
+    """Read top-level ``crew:`` scalar keys from ``config.yaml`` without requiring PyYAML."""
+    if not config_path.is_file():
+        return {}
+    try:
+        lines = config_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    out: dict[str, str] = {}
+    inside = False
+    for line in lines:
+        if re.match(r"^crew:\s*$", line):
+            inside = True
+            continue
+        if inside:
+            if line and not line.startswith((" ", "\t")):
+                break
+            m = re.match(r"^\s+([a-zA-Z0-9_]+):\s*(.+?)\s*$", line)
+            if m:
+                out[m.group(1)] = m.group(2).strip().strip("'\"")
+    return out
+
+
+def resolve_budget_floor_tokens(cfg: Mapping[str, Any] | None = None, *, home: Path | str | None = None) -> int:
+    """Resolve ``budget_floor_tokens`` from Crew's ``roles.json`` (fallback ``120_000``)."""
+    cfg_map = cfg or {}
+    fallback = max(1_000, int(cfg_map.get("budget_floor_tokens", _DEFAULT_BUDGET_FLOOR_TOKENS) or _DEFAULT_BUDGET_FLOOR_TOKENS))
+    candidates: list[Path] = []
+    for explicit_key in ("crew_roles_path", "roles_path"):
+        raw_explicit = str(cfg_map.get(explicit_key) or "").strip()
+        if raw_explicit:
+            candidates.append(Path(raw_explicit).expanduser())
+    crew_sub = cfg_map.get("crew")
+    if isinstance(crew_sub, Mapping):
+        raw_sub = str(crew_sub.get("roles_path") or "").strip()
+        if raw_sub:
+            candidates.append(Path(raw_sub).expanduser())
+
+    env_home = str(os.getenv("HERMES_HOME") or "").strip()
+    active_home = Path(home).expanduser() if home is not None else (Path(env_home).expanduser() if env_home else hermes_home())
+    root_home = active_home.parent.parent if active_home.parent.name.lower() == "profiles" else active_home
+    homes = [active_home] if active_home == root_home else [active_home, root_home]
+
+    for h in homes:
+        crew_cfg = _read_crew_yaml_scalars(h / "config.yaml")
+        if crew_cfg.get("roles_path"):
+            candidates.append(Path(crew_cfg["roles_path"]).expanduser())
+        candidates.append(h / "roles" / "crew" / "roles.json")
+        if crew_cfg.get("source_dir"):
+            candidates.append(Path(crew_cfg["source_dir"]).expanduser() / "roles" / "roles.json")
+
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not cand.is_file():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(data, dict) and data.get("budget_floor_tokens") is not None:
+            try:
+                floor_val = int(data["budget_floor_tokens"])
+            except (TypeError, ValueError):
+                continue
+            if floor_val > 0:
+                return floor_val
+    return fallback
 
 
 def parse_checkpoint_fractions(raw: str) -> tuple[float, ...]:
@@ -57,7 +304,7 @@ def parse_crew_contract_fields(body: str) -> dict[str, str]:
         if not m:
             continue
         key = re.sub(r"\s+", " ", m.group(1).strip().lower())
-        val = m.group(2).strip().strip("*_").strip()
+        val = _strip_outer_bold_only(m.group(2))
         if val:
             fields[key] = val
     return fields
@@ -66,7 +313,7 @@ def parse_crew_contract_fields(body: str) -> dict[str, str]:
 def parse_crew_budget_tokens(body: str) -> int | None:
     """Parse an explicit Crew ``Budget:`` token ceiling when positive and well-formed."""
     fields = parse_crew_contract_fields(body)
-    raw = str(fields.get("budget") or "").strip().strip("`\"'").strip("*_").strip()
+    raw = strip_matched_outer_delimiters(str(fields.get("budget") or ""))
     if not raw or raw.lower() in {"none", "n/a", "-"} or "$" in raw or "usd" in raw.lower():
         return None
     m = _CREW_BUDGET_RE.match(raw)
@@ -107,27 +354,18 @@ def _extract_crew_flat_dod_lines(body: str) -> list[str]:
     if not fields:
         return []
     items: list[str] = []
-    done_when = fields.get("done when", "").strip().strip("*_").strip()
-    if done_when and done_when.lower() not in {"none", "n/a", "-"}:
-        parts = [p.strip().rstrip(";") for p in _NUMBERED_CLAUSE_SPLIT_RE.split(done_when) if p.strip()]
-        if len(parts) <= 1 and ";" in done_when:
-            parts = [p.strip() for p in done_when.split(";") if p.strip()]
-        for clause in parts:
-            items.append(f"Crew Done-when satisfied: {clause}")
-    units = fields.get("units", "").strip().strip("*_").strip()
+    for clause in split_done_when_clauses(fields.get("done when", "")):
+        items.append(f"Crew Done-when satisfied: {clause}")
+    units = _strip_outer_bold_only(fields.get("units", ""))
     if units and units.lower() not in {"none", "n/a", "-"}:
-        unit_parts = [u.strip() for u in units.split("|") if u.strip()]
+        unit_parts = [strip_matched_outer_delimiters(u) for u in _split_outside_backticks(units, {"|"}) if strip_matched_outer_delimiters(u)]
         if unit_parts:
             items.append(f"Crew Units satisfied: {', '.join(unit_parts)}")
-    artifact = fields.get("artifact", "").strip().strip("`\"'").strip("*_").strip()
-    if artifact and artifact.lower() not in {"none", "n/a", "-"}:
-        # Take first path token if notes follow in parentheses
-        artifact_path = artifact.split(" (")[0].strip().strip("`\"'").strip("*_").strip()
+    concrete_artifacts, _advisory_artifacts = parse_crew_artifact_paths(fields.get("artifact", ""))
+    for artifact_path in concrete_artifacts:
         items.append(f"Required artifact exists: `{artifact_path}`")
-    proof_cmd = fields.get("proof command", "").strip().strip("`\"'").strip("*_").strip()
+    proof_cmd = strip_matched_outer_delimiters(fields.get("proof command", ""))
     if proof_cmd and proof_cmd.lower() not in {"none", "n/a", "-"}:
-        if proof_cmd.startswith("`") and proof_cmd.endswith("`") and len(proof_cmd) > 2:
-            proof_cmd = proof_cmd[1:-1].strip()
         items.append(f"Proof command passes (rc=0): `{proof_cmd}`")
     return items
 
@@ -314,6 +552,45 @@ def _validate_canonical_scope(supervisor, *, task_id: str, task: Any, session_id
     return scope
 
 
+def resolve_task_budget_and_criteria(
+    body: str,
+    cfg: Mapping[str, Any] | None = None,
+    *,
+    explicit_budget_override: int | None = None,
+) -> tuple[int, list[dict[str, Any]], int]:
+    """Compute two-way clamped task budget, criteria list, and reserve tokens from a card body."""
+    cfg_map = dict(cfg or {})
+    dod_lines = extract_dod_lines(body)
+    if bool(cfg_map.get("auto_estimate_task_budget", True)):
+        task_budget = estimate_task_budget(
+            body,
+            len(dod_lines),
+            floor_tokens=int(cfg_map.get("default_task_budget_tokens", 70000)),
+            base_tokens=int(cfg_map.get("budget_estimator_base_tokens", 120000)),
+            per_criterion_tokens=int(cfg_map.get("budget_estimator_per_criterion_tokens", 75000)),
+            body_char_factor=float(cfg_map.get("budget_estimator_body_char_factor", 25.0)),
+            safety_multiplier=float(cfg_map.get("budget_estimator_safety_multiplier", 1.25)),
+            max_tokens=int(cfg_map.get("budget_estimator_max_tokens", 2000000)),
+        )
+    else:
+        task_budget = int(cfg_map.get("default_task_budget_tokens", 70000))
+
+    chosen_explicit = explicit_budget_override if explicit_budget_override is not None else parse_crew_budget_tokens(body)
+    if chosen_explicit is not None:
+        floor = resolve_budget_floor_tokens(cfg_map)
+        explicit_cap = max(
+            floor,
+            int(cfg_map.get("budget_estimator_max_tokens", 2000000)),
+            int(cfg_map.get("explicit_task_budget_max_tokens", _EXPLICIT_TASK_BUDGET_MAX_TOKENS)),
+        )
+        task_budget = max(floor, min(int(chosen_explicit), explicit_cap))
+
+    criteria, reserve = build_criteria(body, total_budget=task_budget)
+    if criteria and bool(cfg_map.get("budget_dod_required", True)):
+        criteria.append(budget_criterion(task_budget, tolerance=float(cfg_map.get("budget_dod_tolerance", 1.10))))
+    return task_budget, criteria, reserve
+
+
 def ensure_kanban_binding(supervisor, *, task_id: str = "", session_id: str = "") -> RunIdentity | None:
     cfg = settings()
     if not cfg.get("auto_bind_kanban", True):
@@ -358,35 +635,18 @@ def ensure_kanban_binding(supervisor, *, task_id: str = "", session_id: str = ""
     active = supervisor.active_contract(tid)
     if active is None:
         body = str(_task_attr(task, "body", "") or "")
-        dod_lines = extract_dod_lines(body)
-        if bool(cfg.get("auto_estimate_task_budget", True)):
-            task_budget = estimate_task_budget(
-                body,
-                len(dod_lines),
-                floor_tokens=int(cfg.get("default_task_budget_tokens", 70000)),
-                base_tokens=int(cfg.get("budget_estimator_base_tokens", 120000)),
-                per_criterion_tokens=int(cfg.get("budget_estimator_per_criterion_tokens", 75000)),
-                body_char_factor=float(cfg.get("budget_estimator_body_char_factor", 25.0)),
-                safety_multiplier=float(cfg.get("budget_estimator_safety_multiplier", 1.25)),
-                max_tokens=int(cfg.get("budget_estimator_max_tokens", 2000000)),
-            )
-        else:
-            task_budget = int(cfg.get("default_task_budget_tokens", 70000))
         explicit_budget = parse_crew_budget_tokens(body)
-        if explicit_budget is not None and explicit_budget > task_budget:
-            explicit_cap = max(
-                int(cfg.get("budget_estimator_max_tokens", 2000000)),
-                int(cfg.get("explicit_task_budget_max_tokens", _EXPLICIT_TASK_BUDGET_MAX_TOKENS)),
-            )
-            task_budget = min(explicit_budget, explicit_cap)
-        criteria, reserve = build_criteria(body, total_budget=task_budget)
-        if criteria and bool(cfg.get("budget_dod_required", True)):
-            criteria.append(budget_criterion(task_budget, tolerance=float(cfg.get("budget_dod_tolerance", 1.10))))
+        task_budget, criteria, reserve = resolve_task_budget_and_criteria(
+            body, cfg, explicit_budget_override=explicit_budget
+        )
         if not criteria:
-            supervisor.store.add_diagnostic(
-                task_id=tid, run_id=run_id, kind="autobind_no_structured_dod",
-                payload={"title": str(_task_attr(task, "title", "") or "")}, created_at=utc_now(),
-            )
+            if supervisor.store.latest_diagnostic(
+                task_id=tid, run_id=run_id, kind="autobind_no_structured_dod"
+            ) is None:
+                supervisor.store.add_diagnostic(
+                    task_id=tid, run_id=run_id, kind="autobind_no_structured_dod",
+                    payload={"title": str(_task_attr(task, "title", "") or "")}, created_at=utc_now(),
+                )
             return None
         out = supervisor.bind_contract(
             task_id=tid,

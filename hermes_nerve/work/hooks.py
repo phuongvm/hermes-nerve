@@ -8,7 +8,12 @@ from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any
 
-from .autobind import _CANONICAL_TASK_ID_RE, ensure_kanban_binding, infer_run_terminal_mode
+from .autobind import (
+    _CANONICAL_TASK_ID_RE,
+    ensure_kanban_binding,
+    infer_run_terminal_mode,
+    parse_crew_contract_fields,
+)
 from .deterministic import canonical_completion_summary, observe_crew_verdict, observe_test_result
 from .runtime import dispatch_tool, enabled, reviewer, settings, supervisor, tool_dispatcher_available
 from .router import recent_failure_fingerprints, should_call_provider
@@ -24,7 +29,7 @@ _CONTROLLER_COMPLETION_DISPATCH = ContextVar("jev_controller_completion_dispatch
 _CONTROLLER_COMPLETION_ATTEMPTS = 3
 
 _CHECKPOINT_SAFE_TOOLS = {
-    "nerve_work_event", "nerve_work_status", "kanban_request_review", "kanban_block",
+    "nerve_work_event", "nerve_work_status", "kanban_request_review", "kanban_block", "kanban_comment",
     "read_file", "search_files", "file_read", "file_search",
 }
 
@@ -581,6 +586,8 @@ def pre_tool_call(tool_name: str, args: dict, task_id: str | None = None, sessio
         and bool(_CONTROLLER_COMPLETION_DISPATCH.get())
     ):
         return None
+    if name == "kanban_comment" and bool(_CONTROLLER_COMPLETION_DISPATCH.get()):
+        return None
 
     try:
         terminal_control = sup.control_for_run(identity)
@@ -942,20 +949,47 @@ def post_tool_call(*, tool_name: str, args: dict[str, Any], result: str, task_id
             pass
 
 
+def _is_crew_contract_card(sup, identity) -> bool:
+    """Return True when *identity* belongs to a Crew contract card (Role:/Verify: present)."""
+    try:
+        from .autobind import _load_canonical_task, _task_attr
+        task = _load_canonical_task(identity.task_id)
+    except Exception:
+        task = None
+    if task is not None:
+        body = str(_task_attr(task, "body", "") or "")
+        fields = parse_crew_contract_fields(body)
+        return bool(fields.get("role") or fields.get("verify") or fields.get("proof command"))
+    try:
+        contract = sup.active_contract(identity.task_id)
+        if contract is not None:
+            return any(
+                str(c.description or "").lower().startswith(("crew done-when satisfied:", "crew units satisfied:"))
+                for c in contract.criteria
+            )
+    except Exception:
+        pass
+    return False
+
+
 def _nerve_review_handoff(sup, identity, decision, *, forecast: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return irreversible budget authority to Hermes' reviewer/orchestrator lane.
 
-    Nerve may pause/handoff spending, but it never marks the task failed for economic
-    reasons. When no distinct reviewer profile is configured (empty or equal to the
-    active worker profile), fall back to ``kanban_block`` with ``kind='needs_input'``
-    so the same worker cannot self-claim its own ``review`` card in an infinite loop.
+    On Crew contract cards (`Role:`/`Verify:` present), set local `REPLAN`
+    (`orchestrator_review_required=True`), post a structured budget telemetry
+    `kanban_comment`, and dispatch a healable `kanban_block(kind='transient',
+    reason='nerve-budget: ...')` rather than firing unproved `kanban_request_review`
+    or an unhealable `needs_input` block. Non-Crew cards retain `kanban_request_review`
+    (when a distinct reviewer is configured) or `kanban_block(kind='needs_input')`.
     """
     from .models import utc_now
+    is_crew_card = _is_crew_contract_card(sup, identity)
     payload = {
         **decision.as_dict(),
         "source": "nerve_observer",
         "kill_switch": False,
         "orchestrator_review_required": True,
+        "crew_card": bool(is_crew_card),
         "forecast": dict(forecast or {}),
     }
     existing = sup.control_for_run(identity)
@@ -978,9 +1012,33 @@ def _nerve_review_handoff(sup, identity, decision, *, forecast: dict[str, Any] |
         has_distinct_reviewer = bool(configured_reviewer) and (
             configured_reviewer.lower().lstrip("@") != current_profile.lower().lstrip("@")
         )
-        if has_distinct_reviewer:
-            dispatched_tool = "kanban_request_review"
+        comment_args: dict[str, Any] | None = None
+        if is_crew_card:
+            fc_val = str((forecast or {}).get("value") or "N/A")
+            comment_body = (
+                f"[Nerve Budget Telemetry] run={identity.run_id} level={decision.level} "
+                f"consumed={decision.consumed_tokens}/{decision.token_target} accounted tokens "
+                f"({decision.fraction_of_target:.2f}x target, base={decision.base_token_target}, "
+                f"extension={decision.extension_tokens}, forecast={fc_val}). "
+                f"Reason: {decision.reason}"
+            )[:2000]
+            comment_args = {
+                "task_id": identity.task_id,
+                "body": comment_body,
+            }
+            dispatched_tool = "kanban_block"
             args: dict[str, Any] = {
+                "task_id": identity.task_id,
+                "kind": "transient",
+                "reason": (
+                    f"nerve-budget: consumed {decision.consumed_tokens}/{decision.token_target} accounted tokens "
+                    f"({decision.fraction_of_target:.2f}x target); routing to Crew coordinator. "
+                    + decision.reason
+                )[:1000],
+            }
+        elif has_distinct_reviewer:
+            dispatched_tool = "kanban_request_review"
+            args = {
                 "task_id": identity.task_id,
                 "reviewer": configured_reviewer,
                 "summary": (
@@ -1012,6 +1070,13 @@ def _nerve_review_handoff(sup, identity, decision, *, forecast: dict[str, Any] |
             }
         token = _CONTROLLER_COMPLETION_DISPATCH.set(True)
         try:
+            comment_ok: bool | None = None
+            if comment_args is not None:
+                try:
+                    comment_res = dispatch_tool("kanban_comment", comment_args)
+                    comment_ok, _ = _native_dispatch_succeeded(comment_res)
+                except Exception:
+                    comment_ok = False
             native = dispatch_tool(dispatched_tool, args)
             ok, text = _native_dispatch_succeeded(native)
             sup.store.add_diagnostic(
@@ -1021,6 +1086,8 @@ def _nerve_review_handoff(sup, identity, decision, *, forecast: dict[str, Any] |
                 payload={
                     "ok": bool(ok),
                     "tool": dispatched_tool,
+                    "block_kind": args.get("kind"),
+                    "comment_ok": comment_ok,
                     "configured_reviewer": configured_reviewer,
                     "worker_profile": current_profile,
                     "result": str(text)[:1200],

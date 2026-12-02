@@ -99,6 +99,8 @@ class CrewDoDAndHandoffTests(unittest.TestCase):
                 contract = runtime.supervisor().active_contract("t_abc12345")
                 assert contract is not None
                 self.assertGreaterEqual(len(contract.criteria), 2)
+                # Explicit Budget: 2000 tokens is clamped two-way up to the 120,000 Crew budget floor
+                self.assertEqual(contract.allocated_tokens, 120_000)
 
                 # Premature kanban_complete must be blocked because Artifact: report.txt and proof command are unmet
                 directive = hooks.pre_tool_call(
@@ -493,20 +495,35 @@ class CrewDoDAndHandoffTests(unittest.TestCase):
                     "usage": {"input_tokens": 10, "output_tokens": 0},
                 }
 
-        body = (
+        crew_body = (
             "Role: worker\n"
             "Verify: dual\n"
             "Budget: 1000000 tokens\n"
             "Done when: (1) Implement fix\n"
             "proof command: `pytest -q`\n"
         )
+        non_crew_body = (
+            "## Definition of Done\n"
+            "- Implement fix\n"
+            "- Run `pytest -q`\n"
+        )
 
-        for case_label, configured_rev, worker_prof, expect_tool in (
-            ("empty_reviewer", "", "coder", "kanban_block"),
-            ("same_profile", "coder", "coder", "kanban_block"),
-            ("same_profile_at_case", "@Coder", "coder", "kanban_block"),
-            ("distinct_reviewer", "reviewer", "coder", "kanban_request_review"),
-        ):
+        # Amended NERVE-INV-5:
+        # 1) Crew cards ALWAYS route via local REPLAN + telemetry kanban_comment + kanban_block(kind='transient'),
+        #    never unproved kanban_request_review or unhealable needs_input.
+        # 2) Non-Crew cards preserve distinct_reviewer -> kanban_request_review and missing/same -> kanban_block(kind='needs_input').
+        matrix = (
+            ("crew_empty_reviewer", crew_body, "", "coder", ["kanban_comment", "kanban_block"], "transient"),
+            ("crew_same_profile", crew_body, "coder", "coder", ["kanban_comment", "kanban_block"], "transient"),
+            ("crew_same_profile_at_case", crew_body, "@Coder", "coder", ["kanban_comment", "kanban_block"], "transient"),
+            ("crew_distinct_reviewer", crew_body, "reviewer", "coder", ["kanban_comment", "kanban_block"], "transient"),
+            ("plain_empty_reviewer", non_crew_body, "", "coder", ["kanban_block"], "needs_input"),
+            ("plain_same_profile", non_crew_body, "coder", "coder", ["kanban_block"], "needs_input"),
+            ("plain_same_profile_at_case", non_crew_body, "@Coder", "coder", ["kanban_block"], "needs_input"),
+            ("plain_distinct_reviewer", non_crew_body, "reviewer", "coder", ["kanban_request_review"], None),
+        )
+
+        for case_label, card_body, configured_rev, worker_prof, expect_tools, expect_block_kind in matrix:
             with self.subTest(case=case_label), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 ws = root / "workspace"
@@ -524,7 +541,7 @@ class CrewDoDAndHandoffTests(unittest.TestCase):
                 task_obj = SimpleNamespace(
                     id="t_d41b8068",
                     title=f"Loop guard {case_label}",
-                    body=body,
+                    body=card_body,
                     current_run_id=2,
                     claim_lock="claim-2",
                 )
@@ -543,12 +560,12 @@ class CrewDoDAndHandoffTests(unittest.TestCase):
                     gate_res = hooks.pre_tool_call(name, args, task_id="t_d41b8068", session_id="s-loop")
                     self.assertIsNone(gate_res, f"Controller dispatch {name} must not be bounced by pre_tool_call: {gate_res}")
                     dispatched.append((name, dict(args)))
-                    return json.dumps({"ok": True, "task_id": "t_d41b8068", "status": "blocked" if name == "kanban_block" else "review"})
+                    return json.dumps({"ok": True, "task_id": "t_d41b8068", "status": "blocked" if name == "kanban_block" else "ok"})
 
                 runtime.set_tool_dispatcher(_reentrant_dispatch)
                 try:
                     with patch.dict(os.environ, env, clear=False), patch.object(
-                        autobind, "_load_canonical_task", side_effect=lambda tid: task_obj if tid == "t_d41b8068" else None
+                        autobind, "_load_canonical_task", side_effect=lambda tid, t=task_obj: t if tid == "t_d41b8068" else None
                     ):
                         ident = hooks.bootstrap_kanban_worker(task_id="t_d41b8068", session_id="s-loop")
                         assert ident is not None
@@ -562,12 +579,17 @@ class CrewDoDAndHandoffTests(unittest.TestCase):
                             usage={"input_tokens": 850_000, "output_tokens": 0},
                         )
 
-                    self.assertEqual([name for name, _ in dispatched], [expect_tool])
-                    _, call_args = dispatched[0]
-                    if expect_tool == "kanban_block":
+                    self.assertEqual([name for name, _ in dispatched], expect_tools)
+                    last_name, call_args = dispatched[-1]
+                    if last_name == "kanban_block":
                         self.assertEqual(call_args.get("task_id"), "t_d41b8068")
-                        self.assertEqual(call_args.get("kind"), "needs_input")
+                        self.assertEqual(call_args.get("kind"), expect_block_kind)
                         self.assertTrue(str(call_args.get("reason") or "").strip())
+                        if expect_block_kind == "transient":
+                            self.assertTrue(str(call_args.get("reason") or "").startswith("nerve-budget:"))
+                            comment_args = dispatched[0][1]
+                            self.assertEqual(comment_args.get("task_id"), "t_d41b8068")
+                            self.assertIn("850000", str(comment_args.get("body") or ""))
                         # Verify exact kanban_block schema compliance (no unknown keys like summary/metadata)
                         self.assertTrue(set(call_args.keys()).issubset({"task_id", "kind", "reason"}))
                     else:

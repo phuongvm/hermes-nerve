@@ -14,6 +14,7 @@ from .host_settings import load_host_settings
 from .integrations import shared_context
 from .modules import MODULES
 from .profiles import clear_profile, load_profile, restore_profile_state, save_profile, snapshot_profile_state
+from .work.kanban_adapter import CanonicalKanbanAdapter
 
 
 def _host_getter():
@@ -223,6 +224,215 @@ def _interactive():
     return 0
 
 
+def _work_settings_from_host() -> dict:
+    raw, _ = load_host_settings()
+    mapped: dict = {}
+    for k, v in (raw or {}).items():
+        if k.startswith("work_"):
+            mapped[k[len("work_") :]] = v
+        else:
+            mapped[k] = v
+    return mapped
+
+
+def _emit_amend(payload: dict, *, as_json: bool, stream=None) -> None:
+    out_stream = stream if stream is not None else sys.stdout
+    if as_json:
+        print(json.dumps(payload, sort_keys=True), file=out_stream)
+    elif payload.get("ok"):
+        if payload.get("amended"):
+            c = payload.get("contract") or {}
+            print(
+                f"Amended {payload.get('task_id')} -> v{c.get('version')} "
+                f"(hash={c.get('contract_hash')}, allocated_tokens={c.get('allocated_tokens')})",
+                file=out_stream,
+            )
+        else:
+            print(
+                f"Unchanged {payload.get('task_id')} ({payload.get('reason', 'unchanged')})",
+                file=out_stream,
+            )
+    else:
+        print(f"nerve amend failed: {payload.get('error', 'unknown error')}", file=sys.stderr)
+
+
+def _cmd_amend(args) -> int:
+    from .work.autobind import (
+        _EXPLICIT_TASK_BUDGET_MAX_TOKENS,
+        _LocalAccept,
+        _task_attr,
+        parse_checkpoint_fractions,
+        resolve_budget_floor_tokens,
+        resolve_task_budget_and_criteria,
+    )
+    from .work.nerve import budget_criterion
+    from .work.supervisor import CardSupervisor
+
+    task_id = str(args.task or "").strip()
+    if not task_id:
+        _emit_amend({"ok": False, "amended": False, "error": "--task is required"}, as_json=bool(args.json))
+        return 2
+
+    cfg = _work_settings_from_host()
+    sup = CardSupervisor(store_path=Path(args.db).expanduser() if str(args.db or "").strip() else None)
+    previous = sup.active_contract(task_id)
+    checkpoints = list(parse_checkpoint_fractions(cfg.get("checkpoint_fractions", "0.40,0.70")))
+
+    if args.from_card:
+        try:
+            task = CanonicalKanbanAdapter(board=args.board).get_task(task_id)
+        except Exception as exc:
+            _emit_amend(
+                {"ok": False, "amended": False, "task_id": task_id, "error": f"{type(exc).__name__}: {exc}"},
+                as_json=bool(args.json),
+            )
+            return 1
+        if task is None:
+            _emit_amend(
+                {"ok": False, "amended": False, "task_id": task_id, "error": f"Kanban task {task_id!r} not found"},
+                as_json=bool(args.json),
+            )
+            return 1
+        body = str(_task_attr(task, "body", "") or "")
+        goal = (
+            str(args.goal).strip()
+            if args.goal
+            else str(_task_attr(task, "title", "") or (previous.goal if previous else task_id))
+        )
+        _budget, criteria, reserve = resolve_task_budget_and_criteria(
+            body, cfg, explicit_budget_override=args.budget
+        )
+        if not criteria:
+            if previous is None:
+                _emit_amend(
+                    {"ok": True, "amended": False, "task_id": task_id, "reason": "no_structured_dod"},
+                    as_json=bool(args.json),
+                )
+                return 0
+            _emit_amend(
+                {
+                    "ok": False,
+                    "amended": False,
+                    "task_id": task_id,
+                    "error": "updated card has no structured DoD criteria",
+                },
+                as_json=bool(args.json),
+            )
+            return 1
+    else:
+        if previous is None:
+            _emit_amend(
+                {
+                    "ok": False,
+                    "amended": False,
+                    "task_id": task_id,
+                    "error": "cannot amend a task with no existing contract",
+                },
+                as_json=bool(args.json),
+            )
+            return 1
+        if args.goal is None and args.budget is None:
+            _emit_amend(
+                {
+                    "ok": True,
+                    "amended": False,
+                    "reason": "unchanged",
+                    "task_id": task_id,
+                    "version": previous.version,
+                    "contract_hash": previous.contract_hash,
+                    "allocated_tokens": previous.allocated_tokens,
+                },
+                as_json=bool(args.json),
+            )
+            return 0
+        goal = str(args.goal).strip() if args.goal else previous.goal
+        checkpoints = list(previous.checkpoint_fractions)
+        if args.budget is not None:
+            floor = resolve_budget_floor_tokens(cfg)
+            explicit_cap = max(
+                floor,
+                int(cfg.get("budget_estimator_max_tokens", 2_000_000)),
+                int(cfg.get("explicit_task_budget_max_tokens", _EXPLICIT_TASK_BUDGET_MAX_TOKENS)),
+            )
+            new_total = max(floor, min(int(args.budget), explicit_cap))
+            substantive = [c.as_dict() for c in previous.criteria if c.id != "DOD-BUDGET"]
+            had_budget_crit = any(c.id == "DOD-BUDGET" for c in previous.criteria)
+            reserve = max(1000, int(new_total * 0.15))
+            usable = max(len(substantive), new_total - reserve)
+            per = max(1, usable // len(substantive))
+            rem = max(0, usable - per * len(substantive))
+            for idx, item in enumerate(substantive, 1):
+                item["estimated_tokens"] = per + (1 if idx <= rem else 0)
+            criteria = list(substantive)
+            if had_budget_crit or bool(cfg.get("budget_dod_required", True)):
+                criteria.append(budget_criterion(new_total, tolerance=float(cfg.get("budget_dod_tolerance", 1.10))))
+        else:
+            criteria = [c.as_dict() for c in previous.criteria]
+            reserve = previous.reserve_tokens
+
+    try:
+        out = sup.bind_contract(
+            task_id=task_id,
+            goal=goal,
+            criteria=criteria,
+            reserve_tokens=reserve,
+            checkpoint_fractions=checkpoints,
+            actor=str(args.actor or "orchestrator"),
+            amend=previous is not None,
+            preflight_result=_LocalAccept(),
+        )
+    except ValueError as exc:
+        if previous is not None and "semantically identical" in str(exc):
+            _emit_amend(
+                {
+                    "ok": True,
+                    "amended": False,
+                    "reason": "unchanged",
+                    "task_id": task_id,
+                    "version": previous.version,
+                    "contract_hash": previous.contract_hash,
+                    "allocated_tokens": previous.allocated_tokens,
+                },
+                as_json=bool(args.json),
+            )
+            return 0
+        _emit_amend(
+            {"ok": False, "amended": False, "task_id": task_id, "error": str(exc)},
+            as_json=bool(args.json),
+        )
+        return 1
+    except Exception as exc:
+        _emit_amend(
+            {"ok": False, "amended": False, "task_id": task_id, "error": f"{type(exc).__name__}: {exc}"},
+            as_json=bool(args.json),
+        )
+        return 1
+
+    if not out.get("accepted"):
+        _emit_amend(
+            {
+                "ok": False,
+                "amended": False,
+                "task_id": task_id,
+                "error": str(out.get("reason") or "preflight rejected"),
+            },
+            as_json=bool(args.json),
+        )
+        return 1
+
+    _emit_amend(
+        {
+            "ok": True,
+            "amended": True,
+            "task_id": task_id,
+            "board": args.board,
+            "contract": out["contract"],
+        },
+        as_json=bool(args.json),
+    )
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="nerve")
     sub = parser.add_subparsers(dest="command")
@@ -245,7 +455,19 @@ def main(argv=None):
     exp.add_argument("--claim-id", default="")
     exp.add_argument("--scope", default="{}", help="JSON object, e.g. {\"repository\":\"owner/repo\"}")
     exp.add_argument("--limit", type=int, default=8)
+    amend = sub.add_parser("amend", help="Atomically amend a locked work-supervision DoD contract.")
+    amend.add_argument("--task", required=True, help="Canonical Kanban task ID (e.g. t_12345678).")
+    amend.add_argument("--board", default=None, help="Optional Kanban board slug (e.g. crew).")
+    amend.add_argument("--from-card", action="store_true", help="Recompute criteria and budget from the live Kanban card.")
+    amend.add_argument("--goal", default=None, help="Optional updated contract goal text.")
+    amend.add_argument("--budget", type=int, default=None, help="Optional explicit token budget override.")
+    amend.add_argument("--actor", choices=("orchestrator", "reviewer", "human"), default="orchestrator")
+    amend.add_argument("--db", default="", help="Optional explicit work-supervision.sqlite3 path.")
+    amend.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
     args = parser.parse_args(argv)
+
+    if args.command == "amend":
+        return _cmd_amend(args)
 
     if args.command == "ui" or (args.command == "setup" and args.web):
         from .control_panel_server import serve

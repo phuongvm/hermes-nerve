@@ -21,8 +21,29 @@ _SAFE_TEST_PREFIXES = (
     ("python", "-m", "unittest"),
     ("python3", "-m", "unittest"),
 )
-_PATH_RE = re.compile(r"`([^`]+(?:\.py|\.txt|\.md|\.json|\.yaml|\.yml|\.toml))`")
+_PATH_RE = re.compile(
+    r"`([^`]+(?:"
+    r"\.(?:py|ts|tsx|js|mjs|cjs|ps1|sh|rs|go|sql|toml|yaml|yml|json|jsonl|md|txt|html|css|cfg|conf|ini|log|csv|exe)"
+    r"|[/\\]"
+    r"))`",
+    re.I,
+)
 _CMD_RE = re.compile(r"`([^`]*(?:pytest|unittest)[^`]*)`")
+
+
+def _resolve_artifact_path(workspace: str, raw_path: str) -> Path:
+    cleaned = str(raw_path or "").strip()
+    candidate = Path(cleaned).expanduser()
+    if candidate.is_absolute():
+        return candidate
+    return Path(workspace) / candidate
+
+
+def _artifact_exists(workspace: str, raw_path: str) -> bool:
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        return False
+    return _resolve_artifact_path(workspace, cleaned).exists()
 
 
 def _terminal_exit(result: Any, kwargs: dict[str, Any]) -> tuple[int | None, str]:
@@ -1334,14 +1355,14 @@ def _evaluate_criterion(supervisor, identity: RunIdentity, criterion, *, workspa
             alt = re.findall(r"`([^`]+)`", desc)
             paths = alt
         if paths:
-            passed = all((Path(workspace) / rel).is_file() for rel in paths)
+            passed = all(_artifact_exists(workspace, rel) for rel in paths)
             reason = "Required artifact exists." if passed else "Required artifact is missing."
         else:
             return None, "No artifact path found in criterion; abstaining."
     elif "exists" in low:
         paths = _PATH_RE.findall(desc)
         if paths:
-            passed = all((Path(workspace) / rel).is_file() for rel in paths)
+            passed = all(_artifact_exists(workspace, rel) for rel in paths)
             reason = "Required file(s) exist." if passed else "A required file is missing."
     # Crew zero-token criteria (M-02)
     elif "crew done-when satisfied" in low:

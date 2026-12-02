@@ -30,7 +30,12 @@ from .packet_bound import (
     bound_completion_packet,
     partition_completion_batches,
 )
-from .store import SupervisionStore
+from .store import (
+    SUPERVISION_DATA_TABLES,
+    SupervisionStore,
+    migrate_profile_supervision_dbs,
+    shared_supervision_root,
+)
 from .economics import usage_parts
 
 _ALLOWED_EVENTS = {
@@ -841,8 +846,7 @@ def normalize_mode(mode: str) -> str:
 
 
 def default_store_path() -> Path:
-    explicit = str(os.getenv("HERMES_NERVE_SUPERVISION_DB") or "").strip()
-    return Path(explicit).expanduser() if explicit else hermes_home() / "nerve" / "work-supervision.sqlite3"
+    return shared_supervision_root()
 
 
 def normalize_checkpoints(values: list[float] | tuple[float, ...]) -> tuple[float, ...]:

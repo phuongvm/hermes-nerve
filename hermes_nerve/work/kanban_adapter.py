@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 
@@ -10,8 +11,9 @@ class CanonicalKanbanAdapter:
     adapter reports that explicitly instead of inventing a replacement board.
     """
 
-    def __init__(self, kb_module: Any | None = None) -> None:
+    def __init__(self, kb_module: Any | None = None, board: str | None = None) -> None:
         self._kb = kb_module
+        self._board = str(board).strip() if board and str(board).strip() else None
 
     def _module(self):
         if self._kb is not None:
@@ -24,14 +26,29 @@ class CanonicalKanbanAdapter:
         return kb
 
     def _connection(self, kb):
-        """Use Hermes' canonical connection owner across its API split."""
+        """Use Hermes' canonical connection owner across its API split, forwarding board when supported."""
         connect_closing = getattr(kb, "connect_closing", None)
         if not callable(connect_closing):
             try:
                 from hermes_cli.kanban_db_connect import connect_closing
             except ImportError as exc:
                 raise RuntimeError("Hermes canonical Kanban connection API is unavailable") from exc
+        if self._board is not None:
+            try:
+                sig = inspect.signature(connect_closing)
+                accepts_board = "board" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_board = False
+            if accepts_board:
+                return connect_closing(board=self._board)
         return connect_closing()
+
+    def get_task(self, task_id: str) -> Any:
+        kb = self._module()
+        with self._connection(kb) as conn:
+            return kb.get_task(conn, str(task_id or "").strip())
 
     def request_review(
         self,

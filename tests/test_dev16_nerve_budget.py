@@ -264,3 +264,43 @@ def test_review_handoff_without_distinct_reviewer_falls_back_to_kanban_block():
                 assert set(block_args.keys()) <= {"task_id", "kind", "reason"}
             finally:
                 runtime.set_tool_dispatcher(None)
+
+
+def test_crew_card_review_handoff_posts_telemetry_comment_and_transient_block():
+    with tempfile.TemporaryDirectory() as td:
+        sup, _ = _bound(td, reviewer="reviewer")
+        bound = sup.bind_contract(
+            task_id="t_crew01",
+            goal="Crew slice",
+            criteria=[
+                {"id": "DOD-01", "description": "Crew Done-when satisfied: Implement fix", "estimated_tokens": 1_000_000},
+                budget_criterion(1_000_000),
+            ],
+            reserve_tokens=0,
+            preflight_result=Accept(),
+        )
+        ident = RunIdentity("t_crew01", 1, bound["contract"]["contract_hash"], "claim", "coder")
+        sup.bind_run(ident)
+        sup.store.save_run_context(ident, workspace_path=str(Path(td) / "repo"), base_revision="", session_id="s", bound_at="now")
+        sup.engine_factory = lambda: ForecastEngine("MAYBE", 0.72)
+
+        calls = []
+        runtime.set_tool_dispatcher(lambda name, args: calls.append((name, args)) or '{"ok": true}')
+        try:
+            env = {**_env(ident), "HERMES_PROFILE": "coder"}
+            with patch.dict(os.environ, env, clear=False):
+                hooks.post_api_request(
+                    task_id="t_crew01", session_id="s", api_request_id="m",
+                    usage={"input_tokens": 810_000, "output_tokens": 0},
+                )
+            assert [name for name, _ in calls] == ["kanban_comment", "kanban_block"]
+            _, comment_args = calls[0]
+            _, block_args = calls[1]
+            assert comment_args["task_id"] == "t_crew01"
+            assert "810000" in comment_args["body"]
+            assert block_args["task_id"] == "t_crew01"
+            assert block_args["kind"] == "transient"
+            assert str(block_args["reason"]).startswith("nerve-budget:")
+            assert set(block_args.keys()) <= {"task_id", "kind", "reason"}
+        finally:
+            runtime.set_tool_dispatcher(None)
