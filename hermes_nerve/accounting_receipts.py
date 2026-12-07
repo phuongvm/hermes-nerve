@@ -102,11 +102,14 @@ def classify_operation_category(
     change_required: bool,
     trusted_intent: bool,
     requested_paths: tuple[str, ...],
+    verified_worktree_mutation: bool = False,
 ) -> str:
     if stage == "completion_gate":
         return "completion_check"
     if is_prerequisite_read:
         return "prerequisite_read"
+    if stage == "post_tool" and verified_worktree_mutation:
+        return "relevant_mutation" if (not trusted_intent or change_required) else "unrelated_mutation"
     kind = tool_kind(tool_name, args)
     if kind == "mutation":
         relevant = (not trusted_intent or change_required) and mutation_is_relevant(tool_name, args, requested_paths)

@@ -71,6 +71,15 @@ from .router import (
     infer_tool_risk,
     tool_action_fingerprint,
 )
+from .worktree_progress import (
+    MAX_PENDING_WORKTREE_SNAPSHOTS,
+    MAX_VERIFIED_WORKTREE_PATHS,
+    WorktreeSnapshot,
+    capture_worktree_baseline,
+    extract_worktree_targets,
+    terminal_command_succeeded,
+    verify_worktree_transition,
+)
 
 ADMISSION_CHOICES = ["OFF", "WATCH", "ON"]
 _ADMISSION_RANK = {"OFF": 0, "WATCH": 1, "ON": 2}
@@ -143,6 +152,7 @@ _PROGRESS_CHALLENGE_AFTER = 12
 _PROGRESS_BLOCK_AFTER = 16
 _MAX_EXEMPT_BOOT_SKILL_ACTIONS = 16
 _MAX_BASELINE_TESTS_UNDER_STALL = 2
+_MAX_UNVERIFIED_WORKTREE_CANDIDATES_UNDER_STALL = 4
 
 
 def _deterministic_failure_reason(status: str, result: str, error_message: str) -> str:
@@ -303,6 +313,8 @@ class AssignmentProgress:
     baseline_test_runs: int = 0
     exempt_boot_skill_fps: set[str] = field(default_factory=set)
     produced_outputs: set[str] = field(default_factory=set)
+    verified_worktree_paths: set[str] = field(default_factory=set)
+    unverified_worktree_attempts_under_stall: int = 0
     observation_seq: int = 0
     admitted_prerequisite_calls: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_RETAINED_RECEIPTS))
     progress_blocked_calls: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_RETAINED_RECEIPTS))
@@ -344,6 +356,8 @@ class TurnState:
     task_intent_ref: Callable[[], Any] | None = None
     progress: AssignmentProgress = field(default_factory=AssignmentProgress)
     required_outputs: tuple[str, ...] = ()
+    authorized_worktrees: tuple[str, ...] = ()
+    pending_worktree_snapshots: dict[str, WorktreeSnapshot] = field(default_factory=dict)
     progress_challenge_issued: bool = False
     environment_failure_actions: deque = field(default_factory=lambda: deque(maxlen=8))
 
@@ -767,6 +781,7 @@ class NervousSystem:
                 state.active_control = None
                 state.pending_challenges.clear()
                 state.pending_batch.clear()
+                state.pending_worktree_snapshots.clear()
                 state.assessment_inflight = False
                 state.finished = True
             self._turns.clear()
@@ -1009,6 +1024,7 @@ class NervousSystem:
                     disposition = "trusted"
         self._ensure_worker()
         tid = str(turn_id or uuid.uuid4().hex)
+        authorized_wts = extract_worktree_targets(intent_message)
         with self._lock:
             state = TurnState(
                 turn_id=tid,
@@ -1023,6 +1039,7 @@ class NervousSystem:
                 parent_session_id=str(parent_session_id or ""),
                 task_intent_ref=weakref_ref(task_intent) if disposition == "trusted" else None,
                 required_outputs=progress_requested_paths(intent_message, produced_only=True) if disposition == "trusted" else (),
+                authorized_worktrees=authorized_wts,
             )
             first_assignment_turn = False
             if disposition == "trusted":
@@ -1119,6 +1136,7 @@ class NervousSystem:
         outcome: str,
         prereq_snap: dict[str, Any] | None = None,
         is_prerequisite_read: bool = False,
+        verified_worktree_mutation: bool = False,
         active_control_source_override: str | None = None,
         outputs_satisfied_override: bool | None = None,
     ) -> dict[str, Any]:
@@ -1134,6 +1152,7 @@ class NervousSystem:
             change_required=state.change_required,
             trusted_intent=trusted,
             requested_paths=state.requested_paths,
+            verified_worktree_mutation=verified_worktree_mutation,
         )
         if outputs_satisfied_override is not None:
             outputs_satisfied = outputs_satisfied_override
@@ -1509,6 +1528,7 @@ class NervousSystem:
             reason=reason,
             created_at=self._now(),
         )
+        state.progress.unverified_worktree_attempts_under_stall = 0
         self._activate_control(state, directive)
         state.progress_challenge_issued = True
         state.pending_challenges.append(challenge)
@@ -1865,9 +1885,33 @@ class NervousSystem:
         env_failure = environment_failure(tool_name, args, status, result, error_message)
         state = self._resolve_turn(turn_id=str(kwargs.get("turn_id") or ""), session_id=str(kwargs.get("session_id") or ""))
         post_receipt: dict[str, Any] | None = None
+        verified_wt_log_payload: dict[str, Any] | None = None
         active_blocking = False
         if state is not None:
             prereq_snap = self._snapshot_prerequisite_capacity(state)
+            pending_snapshot: WorktreeSnapshot | None = None
+            req_paths_for_wt: tuple[str, ...] = ()
+            with self._lock:
+                if state.pending_worktree_snapshots:
+                    if raw_call_id and raw_call_id in state.pending_worktree_snapshots:
+                        pending_snapshot = state.pending_worktree_snapshots.pop(raw_call_id, None)
+                    else:
+                        pending_snapshot = state.pending_worktree_snapshots.pop(f"fp:{action_fp}", None)
+                req_paths_for_wt = state.requested_paths
+            worktree_transition = None
+            if pending_snapshot is not None:
+                raw_result_payload = kwargs.get("result") if kwargs.get("result") is not None else result
+                cmd_ok = (not is_failure) and terminal_command_succeeded(
+                    status=status,
+                    result=raw_result_payload,
+                    error_message=error_message,
+                    exit_code=exit_code,
+                )
+                worktree_transition = verify_worktree_transition(
+                    pending_snapshot,
+                    command_succeeded=cmd_ok,
+                    requested_paths=req_paths_for_wt,
+                )
             with self._lock:
                 boot_skill_exempt = (
                     not is_failure
@@ -1886,6 +1930,7 @@ class NervousSystem:
                     or str(kwargs.get("error_type") or "").startswith("prerequisite_")
                 )
                 guard_disp = "prerequisite_observed" if is_prereq else "observed"
+                verified_wt_mutation = False
                 if kind == "mutation":
                     state.progress.mutation_attempts += 1
                     if state.required_outputs and not is_failure and status.lower() in {"ok", "success", "passed"}:
@@ -1894,6 +1939,40 @@ class NervousSystem:
                         state.progress.relevant_mutation_attempts += 1
                         if not is_failure and status.lower() in {"ok", "success", "passed"}:
                             state.progress.successful_relevant_mutations += 1
+                elif worktree_transition is not None and worktree_transition.verified:
+                    verified_wt_mutation = True
+                    guard_disp = "worktree_mutation_verified"
+                    state.progress.mutation_attempts += 1
+                    if state.task_intent_disposition != "trusted" or state.change_required:
+                        state.progress.relevant_mutation_attempts += 1
+                        state.progress.successful_relevant_mutations += 1
+                        state.progress.unverified_worktree_attempts_under_stall = 0
+                        for vp in worktree_transition.verified_paths:
+                            if len(state.progress.verified_worktree_paths) >= MAX_VERIFIED_WORKTREE_PATHS:
+                                break
+                            state.progress.verified_worktree_paths.add(vp)
+                        if state.required_outputs and worktree_transition.non_deleted_paths:
+                            for target in state.required_outputs:
+                                if changed_paths_relevant(worktree_transition.non_deleted_paths, (target,)):
+                                    state.progress.produced_outputs.add(target)
+                        if state.active_control is not None and state.active_control.source == "local-progress-stall":
+                            self._metrics["controls_followed"] += 1
+                            self._record_control_lifecycle(
+                                state,
+                                state.active_control,
+                                stage="next_action",
+                                disposition="followed",
+                                proposed_action_fingerprint=action_fp,
+                            )
+                            state.active_control = None
+                    verified_wt_log_payload = {
+                        "turn_id": state.turn_id,
+                        "session_id": state.session_id,
+                        "transition_kind": worktree_transition.transition_kind,
+                        "toplevel": worktree_transition.toplevel,
+                        "new_head_sha": worktree_transition.new_head_sha,
+                        "verified_path_count": len(worktree_transition.verified_paths),
+                    }
                 elif (kind == "test" and test_succeeded(status, kwargs.get("result") if kwargs.get("result") is not None else result, error_message)
                       and not test_result_masked(str((args or {}).get("command") or ""))):
                     state.progress.verified_test_passes += 1
@@ -1961,7 +2040,10 @@ class NervousSystem:
                     outcome=outcome_tok,
                     prereq_snap=prereq_snap,
                     is_prerequisite_read=is_prereq,
+                    verified_worktree_mutation=verified_wt_mutation,
                 )
+        if verified_wt_log_payload is not None:
+            self._log("worktree_progress_verified", verified_wt_log_payload)
         if is_failure and state is not None:
             if (policy_memory_reason and repeat_count == 1
                     and self._policy_memory is not None and not active_blocking):
@@ -2035,7 +2117,7 @@ class NervousSystem:
         REPLAN/GATHER_EVIDENCE decision can now constrain the next exact action,
         and the local repeated-failure breaker works even when Jev is late.
         """
-        if not self._config.enabled or self._config.mode == "shadow":
+        if not self._config.enabled:
             return None
         tool_name = str(kwargs.get("tool_name") or "")
         if tool_name.startswith(("nerve_", "jev_")):
@@ -2044,6 +2126,33 @@ class NervousSystem:
         args = raw_args if isinstance(raw_args, dict) else {}
         state = self._resolve_turn(turn_id=str(kwargs.get("turn_id") or ""), session_id=str(kwargs.get("session_id") or ""))
         if state is None:
+            return None
+        proposed_fp = tool_action_fingerprint(tool_name, args)
+        raw_call_id = kwargs.get("tool_call_id") or ""
+        snap_key = str(raw_call_id) if isinstance(raw_call_id, str) and raw_call_id else f"fp:{proposed_fp}"
+        if self._config.mode == "shadow":
+            if tool_kind(tool_name, args) != "mutation":
+                with self._lock:
+                    turn_finished = state.finished
+                    auth_wts = state.authorized_worktrees
+                    req_paths = state.requested_paths
+                shadow_snap = (
+                    capture_worktree_baseline(
+                        tool_name,
+                        args,
+                        authorized_worktrees=auth_wts,
+                        requested_paths=req_paths,
+                    )
+                    if not turn_finished
+                    else None
+                )
+                if shadow_snap is not None:
+                    with self._lock:
+                        if not state.finished:
+                            state.pending_worktree_snapshots[snap_key] = shadow_snap
+                            while len(state.pending_worktree_snapshots) > MAX_PENDING_WORKTREE_SNAPSHOTS:
+                                oldest = next(iter(state.pending_worktree_snapshots))
+                                state.pending_worktree_snapshots.pop(oldest, None)
             return None
         # Round-6 (N-25): runtime-wide unattended tool-policy memory. Only
         # proven whole-tool blocks are remembered (short TTL, keyed by mode and
@@ -2056,8 +2165,6 @@ class NervousSystem:
             if self._policy_memory is not None and state.active_control is None
             else None
         )
-        proposed_fp = tool_action_fingerprint(tool_name, args)
-        raw_call_id = kwargs.get("tool_call_id") or ""
         if memory is not None:
             prereq_snap = self._snapshot_prerequisite_capacity(state)
             with self._lock:
@@ -2090,6 +2197,19 @@ class NervousSystem:
                     "automatically when the execution mode/config changes or its TTL elapses."
                 ),
             }
+        worktree_snapshot: WorktreeSnapshot | None = None
+        if tool_kind(tool_name, args) != "mutation":
+            with self._lock:
+                turn_finished = state.finished
+                auth_wts = state.authorized_worktrees
+                req_paths = state.requested_paths
+            if not turn_finished:
+                worktree_snapshot = capture_worktree_baseline(
+                    tool_name,
+                    args,
+                    authorized_worktrees=auth_wts,
+                    requested_paths=req_paths,
+                )
         with self._lock:
             progress = state.active_control
             eligible = (
@@ -2097,6 +2217,7 @@ class NervousSystem:
                 and progress.control in BLOCKING_CONTROLS and not state.finished
                 and state.task_intent_disposition == "trusted" and state.session_id == kwargs.get("session_id")
                 and tool_kind(tool_name, args) != "mutation"
+                and worktree_snapshot is None
             )
         if eligible:
             reservation = self._reserve_progress_read(
@@ -2219,6 +2340,13 @@ class NervousSystem:
                         })
                         guard_disp, dec, out_tok = "unrelated_mutation_under_stall", "allow", "allowed"
                     elif (
+                        worktree_snapshot is not None
+                        and state.progress.unverified_worktree_attempts_under_stall
+                        < _MAX_UNVERIFIED_WORKTREE_CANDIDATES_UNDER_STALL
+                    ):
+                        state.progress.unverified_worktree_attempts_under_stall += 1
+                        guard_disp, dec, out_tok = "worktree_mutation_candidate_under_stall", "allow", "allowed"
+                    elif (
                         tool_kind(tool_name, args) == "test"
                         and state.progress.mutation_attempts == 0
                         and state.progress.baseline_test_runs < _MAX_BASELINE_TESTS_UNDER_STALL
@@ -2274,6 +2402,8 @@ class NervousSystem:
                         state, directive, stage="next_action", disposition="followed",
                         proposed_action_fingerprint=proposed_fp,
                     )
+                    if directive.source == "local-progress-stall":
+                        state.progress.unverified_worktree_attempts_under_stall = 0
                     state.active_control = None
                     guard_disp, dec, out_tok = "control_followed", "allow", "allowed"
                 pre_receipt = self._try_build_receipt_locked(
@@ -2289,6 +2419,11 @@ class NervousSystem:
                     prereq_snap=prereq_snap,
                     active_control_source_override=pre_source,
                 )
+            if verdict is None and worktree_snapshot is not None and not state.finished:
+                state.pending_worktree_snapshots[snap_key] = worktree_snapshot
+                while len(state.pending_worktree_snapshots) > MAX_PENDING_WORKTREE_SNAPSHOTS:
+                    oldest = next(iter(state.pending_worktree_snapshots))
+                    state.pending_worktree_snapshots.pop(oldest, None)
         if control_log_payload is not None:
             self._log("control_enforced", control_log_payload)
         self._log_receipt(pre_receipt)
@@ -2933,9 +3068,21 @@ class NervousSystem:
             return None
         changed_paths_present = "changed_paths" in kwargs
         changed_paths = list(kwargs.get("changed_paths") or [])
+        with self._lock:
+            verified_wt_paths = sorted(state.progress.verified_worktree_paths)
+            req_paths = state.requested_paths
+            req_outputs = state.required_outputs
+        effective_changed_paths = list(dict.fromkeys([*changed_paths, *verified_wt_paths]))
+        effective_present = changed_paths_present or bool(verified_wt_paths)
         trusted_output = state.task_intent_disposition == "trusted" and state.change_required
-        coding_change = trusted_output or (state.change_required and (bool(kwargs.get("coding")) or changed_paths_present))
-        relevant_persisted = changed_paths_relevant(changed_paths, state.requested_paths) if changed_paths_present else None
+        coding_change = trusted_output or (state.change_required and (bool(kwargs.get("coding")) or effective_present))
+        relevant_persisted = (
+            changed_paths_relevant(effective_changed_paths, req_paths) if effective_present else None
+        )
+        persisted_output_matches = {
+            target: changed_paths_relevant(effective_changed_paths, (target,))
+            for target in req_outputs
+        }
         prereq_snap = self._snapshot_prerequisite_capacity(state)
         with self._lock:
             no_relevant_attempt = coding_change and state.progress.relevant_mutation_attempts == 0
@@ -2944,7 +3091,7 @@ class NervousSystem:
                 no_relevant_persisted = not state.progress.successful_relevant_mutations or relevant_persisted is not True
                 if state.required_outputs:
                     no_relevant_persisted = not all(
-                        target in state.progress.produced_outputs and changed_paths_relevant(changed_paths, (target,))
+                        target in state.progress.produced_outputs and persisted_output_matches.get(target, False)
                         for target in state.required_outputs
                     )
             missing_verification = (
@@ -3051,6 +3198,7 @@ class NervousSystem:
                 self._metrics["controls_expired"] += 1
                 self._record_control_lifecycle(state, state.active_control, stage="expired", disposition="turn-ended")
                 state.active_control = None
+            state.pending_worktree_snapshots.clear()
             state.finished = True
             completion = {
                 "turn_id": state.turn_id,
