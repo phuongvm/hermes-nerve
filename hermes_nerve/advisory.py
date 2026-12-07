@@ -142,15 +142,20 @@ def reset_for_tests() -> None:
 
 def _stop_worker(timeout: float = 3.0) -> None:
     global _worker
-    _stop.set()
-    try:
-        _queue.put_nowait(_SHUTDOWN)
-    except queue.Full:
-        pass
-    worker = _worker
-    if worker is not None and worker.is_alive():
-        worker.join(timeout=timeout)
-    _worker = None
+    with _state_lock:
+        worker = _worker
+        if worker is None or not worker.is_alive():
+            _worker = None
+            return
+        _stop.set()
+        try:
+            _queue.put_nowait(_SHUTDOWN)
+        except queue.Full:
+            pass
+    worker.join(timeout=timeout)
+    with _state_lock:
+        if _worker is worker:
+            _worker = None
 
 
 def reset_provider_state() -> None:

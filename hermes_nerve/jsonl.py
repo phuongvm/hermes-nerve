@@ -22,6 +22,71 @@ except ImportError:  # pragma: no cover - Windows fallback remains thread-safe.
 _LOCKS_GUARD = threading.Lock()
 _LOCKS: dict[str, threading.RLock] = {}
 
+DEFAULT_MAX_BYTES = 32 * 1024 * 1024  # 32 MiB per active JSONL file
+DEFAULT_MAX_BACKUPS = 3
+
+
+def _rotation_limits() -> tuple[int, int]:
+    """Return (max_bytes, max_backups) from environment, falling back to safe defaults.
+
+    Setting HERMES_NERVE_JSONL_MAX_BYTES=0 disables rotation completely.
+    """
+    raw_bytes = os.getenv("HERMES_NERVE_JSONL_MAX_BYTES", "").strip()
+    if raw_bytes:
+        try:
+            max_bytes = max(0, int(raw_bytes))
+        except ValueError:
+            max_bytes = DEFAULT_MAX_BYTES
+    else:
+        max_bytes = DEFAULT_MAX_BYTES
+
+    raw_backups = os.getenv("HERMES_NERVE_JSONL_MAX_BACKUPS", "").strip()
+    if raw_backups:
+        try:
+            max_backups = max(1, min(20, int(raw_backups)))
+        except ValueError:
+            max_backups = DEFAULT_MAX_BACKUPS
+    else:
+        max_backups = DEFAULT_MAX_BACKUPS
+    return max_bytes, max_backups
+
+
+def _backup_path(selected: Path, index: int) -> Path:
+    return selected.with_name(f"{selected.name}.{index}")
+
+
+def _maybe_rotate_locked(selected: Path) -> bool:
+    """Rotate `selected` when its size meets or exceeds max_bytes.
+
+    Must be called while holding `_lock_for(selected)`. Best-effort on Windows/NFS:
+    any OSError (e.g., transient file sharing lock) leaves the file untouched so
+    the subsequent append never fails.
+    """
+    max_bytes, max_backups = _rotation_limits()
+    if max_bytes <= 0:
+        return False
+    try:
+        st = selected.stat()
+    except OSError:
+        return False
+    if st.st_size < max_bytes:
+        return False
+    try:
+        oldest = _backup_path(selected, max_backups)
+        if oldest.exists():
+            try:
+                oldest.unlink()
+            except OSError:
+                pass
+        for idx in range(max_backups - 1, 0, -1):
+            src = _backup_path(selected, idx)
+            if src.exists():
+                os.replace(str(src), str(_backup_path(selected, idx + 1)))
+        os.replace(str(selected), str(_backup_path(selected, 1)))
+        return True
+    except OSError:
+        return False
+
 
 def _lock_for(path: Path) -> threading.RLock:
     key = str(path.expanduser().resolve(strict=False))
@@ -39,6 +104,7 @@ def append_jsonl(path: Path, record: dict[str, Any]) -> Path:
     payload = (json.dumps(record, sort_keys=True, ensure_ascii=False, default=str) + "\n").encode("utf-8")
     lock = _lock_for(selected)
     with lock:
+        _maybe_rotate_locked(selected)
         fd = os.open(str(selected), os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
         try:
             if _fcntl is not None:
@@ -82,8 +148,12 @@ def append_jsonl_many(
     ).encode("utf-8")
     lock = _lock_for(selected)
     with lock:
+        if must_exist and not selected.exists():
+            return selected
+        rotated = _maybe_rotate_locked(selected)
+        open_flags = (os.O_APPEND | os.O_CREAT | os.O_WRONLY) if rotated else flags
         try:
-            fd = os.open(str(selected), flags, 0o600)
+            fd = os.open(str(selected), open_flags, 0o600)
         except FileNotFoundError:
             if must_exist or require_parent:
                 return selected
