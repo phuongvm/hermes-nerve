@@ -593,6 +593,98 @@ def _parse_git_segment(tokens: list[str]) -> tuple[str, str | None] | None:
     return "git_mutation", explicit_target
 
 
+_PREP_ROOT = "O:/workspaces"
+_PREP_REF = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*")
+
+
+def _matches_authorized_worktree_target(
+    resolved_target: str,
+    *,
+    authorized_worktrees: tuple[str, ...],
+    requested_paths: tuple[str, ...],
+) -> bool:
+    target_key = _canonical_key(resolved_target)
+    target_norm_cf = _normalize_path(resolved_target).rstrip("/").casefold()
+
+    if authorized_worktrees:
+        for auth in authorized_worktrees:
+            if _is_abs_path(auth):
+                if target_key == _canonical_key(auth):
+                    return True
+            else:
+                rel_norm = _normalize_path(auth).rstrip("/").casefold()
+                if rel_norm and (target_norm_cf == rel_norm or target_norm_cf.endswith("/" + rel_norm)):
+                    return True
+        return False
+
+    anchored_wt_requests = [
+        rp for rp in requested_paths
+        if ".worktrees/" in _normalize_path(rp).casefold()
+    ]
+    if anchored_wt_requests:
+        for rp in anchored_wt_requests:
+            norm_rp = _normalize_path(rp)
+            wt_root = _truncate_at_worktrees_segment(norm_rp)
+            if _is_abs_path(wt_root):
+                if target_key == _canonical_key(wt_root):
+                    return True
+            else:
+                wt_cf = wt_root.rstrip("/").casefold()
+                if wt_cf and target_norm_cf.endswith("/" + wt_cf.lstrip("/")):
+                    return True
+        return False
+
+    return True
+
+
+def is_dedicated_worktree_prep_command(
+    command: str,
+    args: dict[str, Any] | None = None,
+    *,
+    authorized_worktrees: tuple[str, ...] = (),
+    requested_paths: tuple[str, ...] = (),
+) -> bool:
+    """Allow only a literal, non-forcing Git bootstrap in the dedicated workspace."""
+    if not re.fullmatch(r'''[A-Za-z0-9_./:\- \t"']+''', command) or ".." in command:
+        return False
+    segments = _tokenize_windows_safe_segments(command)
+    if len(segments) != 1 or segments[0][0] not in ("git", "git.exe"):
+        return False
+    tokens = segments[0][1:]
+    opts = args or {}
+    repo = str(opts.get("workdir") or opts.get("cwd") or os.getcwd()).replace("\\", "/")
+    if tokens[:1] == ["-C"] and len(tokens) >= 2:
+        repo, tokens = tokens[1], tokens[2:]
+    if not re.fullmatch(r"O:/workspaces(?:/oss/[a-z0-9_][a-z0-9_.-]*)?/?", repo, re.I):
+        return False
+    if tokens[:2] != ["worktree", "add"]:
+        return False
+    tokens = tokens[2:]
+    if tokens[:1] == ["-b"] and len(tokens) >= 2 and _PREP_REF.fullmatch(tokens[1]):
+        tokens = tokens[2:]
+    elif tokens[:1] == ["--detach"]:
+        tokens = tokens[1:]
+    if len(tokens) not in (1, 2) or (len(tokens) == 2 and not _PREP_REF.fullmatch(tokens[1])):
+        return False
+    norm_target = tokens[0].rstrip("/")
+    if not re.fullmatch(r"O:/workspaces/\.worktrees/wt-[a-z0-9_][a-z0-9_.-]*", norm_target, re.I):
+        return False
+    # Resolve junctions before granting the exemption, even for a nonexistent leaf.
+    root = _canonical_key(_PREP_ROOT)
+    if os.path.dirname(_canonical_key(norm_target)) != os.path.join(root, ".worktrees"):
+        return False
+    if _canonical_key(repo) != root and not _canonical_key(repo).startswith(root + os.sep):
+        return False
+    if os.path.lexists(norm_target) or is_harness_path(norm_target):
+        return False
+
+    return _matches_authorized_worktree_target(
+        norm_target,
+        authorized_worktrees=authorized_worktrees,
+        requested_paths=requested_paths,
+    )
+
+
 def _parse_watchdog_segment(tokens: list[str]) -> tuple[str, str | None] | None:
     if not tokens:
         return None

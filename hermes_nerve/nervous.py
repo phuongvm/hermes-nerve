@@ -77,6 +77,7 @@ from .worktree_progress import (
     WorktreeSnapshot,
     capture_worktree_baseline,
     extract_worktree_targets,
+    is_dedicated_worktree_prep_command,
     terminal_command_succeeded,
     verify_worktree_transition,
 )
@@ -153,6 +154,7 @@ _PROGRESS_BLOCK_AFTER = 16
 _MAX_EXEMPT_BOOT_SKILL_ACTIONS = 16
 _MAX_BASELINE_TESTS_UNDER_STALL = 2
 _MAX_UNVERIFIED_WORKTREE_CANDIDATES_UNDER_STALL = 4
+_MAX_WORKTREE_PREP_UNDER_STALL = 2
 
 
 def _deterministic_failure_reason(status: str, result: str, error_message: str) -> str:
@@ -315,6 +317,7 @@ class AssignmentProgress:
     produced_outputs: set[str] = field(default_factory=set)
     verified_worktree_paths: set[str] = field(default_factory=set)
     unverified_worktree_attempts_under_stall: int = 0
+    worktree_prep_attempts_under_stall: int = 0
     observation_seq: int = 0
     admitted_prerequisite_calls: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_RETAINED_RECEIPTS))
     progress_blocked_calls: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_RETAINED_RECEIPTS))
@@ -2354,6 +2357,25 @@ class NervousSystem:
                     ):
                         state.progress.baseline_test_runs += 1
                         guard_disp, dec, out_tok = "baseline_test_under_stall", "allow", "allowed"
+                    elif (
+                        str(tool_name or "").strip().lower().rsplit(":", 1)[-1] == "terminal"
+                        and state.progress.worktree_prep_attempts_under_stall < _MAX_WORKTREE_PREP_UNDER_STALL
+                        and not same_action
+                        and not any(
+                            r.get("stage") == "pre_tool"
+                            and r.get("guard_disposition") == "worktree_prep_under_stall"
+                            and r.get("action_fingerprint") == proposed_fp
+                            for r in state.progress.receipts
+                        )
+                        and is_dedicated_worktree_prep_command(
+                            str((args or {}).get("command") or ""),
+                            args,
+                            authorized_worktrees=state.authorized_worktrees,
+                            requested_paths=state.requested_paths,
+                        )
+                    ):
+                        state.progress.worktree_prep_attempts_under_stall += 1
+                        guard_disp, dec, out_tok = "worktree_prep_under_stall", "allow", "allowed"
                     else:
                         directive.attempted_overrides += 1
                         self._metrics["control_override_attempts"] += 1
