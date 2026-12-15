@@ -41,7 +41,7 @@ from .accounting_receipts import (
 from .engine import DecisionEngine
 from . import experience
 from . import jsonl as _jsonl_mod
-from .jsonl import append_jsonl, append_jsonl_many, read_jsonl
+from .jsonl import DEFAULT_MAX_BYTES, append_jsonl, append_jsonl_many, tail_jsonl
 
 _STOCK_EXPERIENCE_DEFAULT_STORE = experience.default_store
 _STOCK_APPEND_JSONL = append_jsonl
@@ -912,7 +912,11 @@ class NervousSystem:
                 return
             out_path = store.path
         try:
-            disk_rows = read_jsonl(out_path)[-2048:] if out_path.is_file() else []
+            disk_rows = (
+                tail_jsonl(out_path, limit=2048, max_bytes_scan=DEFAULT_MAX_BYTES)
+                if out_path.is_file()
+                else []
+            )
         except Exception:
             disk_rows = []
         with self._lock:
@@ -934,7 +938,7 @@ class NervousSystem:
 
         def _warm() -> None:
             try:
-                disk_rows = read_jsonl(out_path)[-2048:]
+                disk_rows = tail_jsonl(out_path, limit=2048, max_bytes_scan=DEFAULT_MAX_BYTES)
             except Exception:
                 disk_rows = []
             with self._lock:

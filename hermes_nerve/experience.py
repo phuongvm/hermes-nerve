@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 from typing import Any, Iterable
 
-from .jsonl import append_jsonl, read_jsonl
+from .jsonl import DEFAULT_MAX_BYTES, append_jsonl, read_jsonl, tail_jsonl
 from .paths import hermes_home
 from .privacy import canonical_hash, redact
 
@@ -158,6 +158,9 @@ class ExperienceStore:
 
     def rows(self) -> list[dict[str, Any]]:
         return read_jsonl(self.path)
+
+    def tail_rows(self, limit: int = 512) -> list[dict[str, Any]]:
+        return tail_jsonl(self.path, limit=limit, max_bytes_scan=DEFAULT_MAX_BYTES)
 
     def claims(self) -> dict[str, dict[str, Any]]:
         claims: dict[str, dict[str, Any]] = {}
@@ -500,19 +503,31 @@ class ExperienceStore:
 
     def capsules(self, *, task_id: str = "", scope: dict[str, Any] | None = None, limit: int = 8) -> list[dict[str, Any]]:
         wanted_scope = _clean_scope(scope)
-        rows: list[dict[str, Any]] = []
-        for row in reversed(self.rows()):
-            if row.get("event") != "run_capsule" or not isinstance(row.get("capsule"), dict):
-                continue
-            capsule = dict(row["capsule"])
-            if task_id and str(capsule.get("task_id") or "") != str(task_id):
-                continue
-            if scope_match_score(capsule.get("scope") or {}, wanted_scope) < 0:
-                continue
-            rows.append(capsule)
-            if len(rows) >= max(0, min(50, int(limit or 0))):
-                break
-        return rows
+        cap = max(0, min(50, int(limit or 0)))
+        if cap <= 0:
+            return []
+        tail_window = max(256, cap * 16)
+        tail_batch = self.tail_rows(limit=tail_window)
+
+        def _collect(source_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            found: list[dict[str, Any]] = []
+            for row in reversed(source_rows):
+                if row.get("event") != "run_capsule" or not isinstance(row.get("capsule"), dict):
+                    continue
+                capsule = dict(row["capsule"])
+                if task_id and str(capsule.get("task_id") or "") != str(task_id):
+                    continue
+                if scope_match_score(capsule.get("scope") or {}, wanted_scope) < 0:
+                    continue
+                found.append(capsule)
+                if len(found) >= cap:
+                    break
+            return found
+
+        fast_hits = _collect(tail_batch)
+        if len(fast_hits) >= cap or len(tail_batch) < tail_window:
+            return fast_hits
+        return _collect(self.rows())
 
     def record_recovery(
         self,

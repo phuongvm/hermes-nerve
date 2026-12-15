@@ -10,7 +10,7 @@ from statistics import median
 from typing import Any, Protocol
 
 from .paths import hermes_home
-from .jsonl import append_jsonl, read_jsonl
+from .jsonl import DEFAULT_MAX_BYTES, append_jsonl, read_jsonl, tail_jsonl
 from .privacy import redact
 
 
@@ -38,6 +38,9 @@ class OutcomeStore:
 
     def rows(self) -> list[dict[str, Any]]:
         return read_jsonl(self.path)
+
+    def recent_rows(self, limit: int = 2048) -> list[dict[str, Any]]:
+        return tail_jsonl(self.path, limit=limit, max_bytes_scan=DEFAULT_MAX_BYTES)
 
     def report(self) -> dict[str, Any]:
         rows = self.rows()
@@ -214,7 +217,7 @@ class HistoricalOutcomeModel:
     def predict(self, features: dict[str, Any]) -> tuple[float | None, int]:
         event_type = str(features.get("decision_type") or features.get("type") or "")
         objective_type = str(features.get("objective_type") or features.get("scope") or "")
-        rows = self.store.rows()
+        rows = self.store.recent_rows(2048) if hasattr(self.store, "recent_rows") else self.store.rows()
         decision_rows = {str(r.get("event_id") or ""): r for r in rows if r.get("record_type") == "decision"}
         labels: list[int] = []
         for row in rows:

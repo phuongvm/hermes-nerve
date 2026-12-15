@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .jsonl import append_jsonl, read_jsonl
+from .jsonl import DEFAULT_MAX_BYTES, append_jsonl, tail_jsonl
 from .paths import hermes_home
 from .privacy import canonical_hash
 
@@ -127,7 +127,7 @@ class PolicyMemory:
             return
         current_time = time.time() if now is None else float(now)
         entries: dict[str, PolicyMemoryEntry] = {}
-        for row in read_jsonl(self.path)[-512:]:
+        for row in tail_jsonl(self.path, limit=512, max_bytes_scan=DEFAULT_MAX_BYTES):
             if row.get("record_type") != "tool_policy_memory":
                 continue
             if str(row.get("runtime_signature") or "") != current_signature:

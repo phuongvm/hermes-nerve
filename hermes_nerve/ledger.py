@@ -14,7 +14,7 @@ from typing import Any
 
 from .privacy import canonical_hash, redact
 from .paths import hermes_home
-from .jsonl import append_jsonl, read_jsonl
+from .jsonl import DEFAULT_MAX_BYTES, append_jsonl, read_jsonl, tail_jsonl
 
 _configured_enabled = True
 _configured_detail = "sanitized"
@@ -116,28 +116,34 @@ def rehydrate(evidence_id: str) -> dict[str, Any]:
     wanted = str(evidence_id or "").strip()
     if not wanted:
         raise ValueError("evidence_id must be non-empty")
-    for record in reversed(_iter_records()):
-        if record.get("event") == "evidence" and record.get("evidence_id") == wanted:
-            if "content" not in record:
-                raise ValueError("evidence exists but ledger detail=hash does not retain rehydratable content")
-            _write(
-                {
-                    "schema": "hermes-nerve-evidence-event/v1",
-                    "event": "rehydrated",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "session_id": _current_session_id,
+    selected = ledger_path()
+    tail_rows = tail_jsonl(selected, limit=512, max_bytes_scan=DEFAULT_MAX_BYTES)
+    candidate_batches = [reversed(tail_rows)]
+    if len(tail_rows) >= 512:
+        candidate_batches.append(reversed(_iter_records(selected)))
+    for batch in candidate_batches:
+        for record in batch:
+            if record.get("event") == "evidence" and record.get("evidence_id") == wanted:
+                if "content" not in record:
+                    raise ValueError("evidence exists but ledger detail=hash does not retain rehydratable content")
+                _write(
+                    {
+                        "schema": "hermes-nerve-evidence-event/v1",
+                        "event": "rehydrated",
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "session_id": _current_session_id,
+                        "evidence_id": wanted,
+                    }
+                )
+                return {
                     "evidence_id": wanted,
+                    "content": record["content"],
+                    "kind": record.get("kind"),
+                    "recoverable": bool(record.get("recoverable")),
+                    "metadata": record.get("metadata") or {},
+                    "content_sha256": record.get("content_sha256"),
+                    "source": record.get("source"),
                 }
-            )
-            return {
-                "evidence_id": wanted,
-                "content": record["content"],
-                "kind": record.get("kind"),
-                "recoverable": bool(record.get("recoverable")),
-                "metadata": record.get("metadata") or {},
-                "content_sha256": record.get("content_sha256"),
-                "source": record.get("source"),
-            }
     raise ValueError(f"evidence_id not found in ledger: {wanted}")
 
 
