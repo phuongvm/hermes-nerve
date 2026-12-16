@@ -425,6 +425,32 @@ def _owns_kanban_terminal_authority() -> bool:
         return False
 
 
+def _active_v1_provenance(turn_provenance: Any) -> dict[str, Any] | None:
+    if not isinstance(turn_provenance, dict):
+        return None
+    if type(turn_provenance.get("schema_version")) is not int or turn_provenance.get("schema_version") != 1:
+        return None
+    if type(turn_provenance.get("authority_active")) is not bool or not turn_provenance.get("authority_active"):
+        return None
+    return turn_provenance
+
+
+def _effective_ids(
+    task_id: str | None = None,
+    session_id: str = "",
+    turn_provenance: Any = None,
+) -> tuple[str, str]:
+    tid = str(task_id or "").strip()
+    sid = str(session_id or "").strip()
+    tp = _active_v1_provenance(turn_provenance)
+    if tp is not None:
+        if not tid and isinstance(tp.get("task_id"), str):
+            tid = tp["task_id"].strip()
+        if not sid and isinstance(tp.get("session_id"), str):
+            sid = tp["session_id"].strip()
+    return tid, sid
+
+
 def _identity(task_id: str | None = None, *, session_id: str = ""):
     identity = runtime_identity_from_env(task_id or os.getenv("HERMES_KANBAN_TASK") or None)
     if identity is not None:
@@ -433,18 +459,46 @@ def _identity(task_id: str | None = None, *, session_id: str = ""):
         return None
     env_tid = str(os.getenv("HERMES_KANBAN_TASK_ID") or os.getenv("HERMES_KANBAN_TASK") or "").strip()
     cand_tid = env_tid or str(task_id or "").strip()
-    if not cand_tid or (not env_tid and not _CANONICAL_TASK_ID_RE.match(cand_tid)):
+    if not cand_tid:
         return None
-    try:
-        identity = ensure_kanban_binding(supervisor(), task_id=cand_tid, session_id=session_id)
-    except Exception:
-        identity = None
-    if identity is not None:
-        return identity
+    if env_tid or _CANONICAL_TASK_ID_RE.match(cand_tid):
+        try:
+            identity = ensure_kanban_binding(supervisor(), task_id=cand_tid, session_id=session_id)
+        except Exception:
+            identity = None
+        if identity is not None:
+            return identity
     try:
         return supervisor().store.current_identity(cand_tid)
     except Exception:
         return None
+
+
+def holds_completion_authority(
+    *,
+    task_id: str = "",
+    session_id: str = "",
+    turn_provenance: Any = None,
+) -> bool:
+    """Return True iff work_supervision owns DoD completion authority for this turn."""
+    if not enabled():
+        return False
+    try:
+        sup = supervisor()
+    except Exception:
+        return False
+    if str(getattr(sup, "mode", "") or "").strip().lower() == "off":
+        return False
+    eff_tid, eff_sid = _effective_ids(task_id, session_id, turn_provenance)
+    identity = _identity(eff_tid or None, session_id=eff_sid)
+    if identity is None:
+        return False
+    try:
+        if sup.active_contract(identity.task_id) is None:
+            return False
+    except Exception:
+        return False
+    return bool(tool_dispatcher_available() or _owns_kanban_terminal_authority())
 
 
 def _checkpoint_safe(tool_name: str, args: dict[str, Any]) -> bool:
@@ -544,7 +598,7 @@ def bootstrap_kanban_worker(*, task_id: str = "", session_id: str = ""):
     return identity
 
 
-def pre_llm_call(*, task_id: str = "", session_id: str = "", **kwargs: Any):
+def pre_llm_call(*, task_id: str = "", session_id: str = "", turn_provenance: Any = None, **kwargs: Any):
     """One-time turn prologue: silently bind the canonical run + structured DoD.
 
     Returns no context on healthy startup. The worker does not pay an explanatory
@@ -552,7 +606,8 @@ def pre_llm_call(*, task_id: str = "", session_id: str = "", **kwargs: Any):
     """
     if not enabled():
         return None
-    identity = _identity(task_id or None, session_id=session_id)
+    eff_tid, eff_sid = _effective_ids(task_id, session_id, turn_provenance)
+    identity = _identity(eff_tid or None, session_id=eff_sid)
     if identity is None:
         return None
     try:
@@ -569,10 +624,18 @@ def pre_llm_call(*, task_id: str = "", session_id: str = "", **kwargs: Any):
     return None
 
 
-def pre_tool_call(tool_name: str, args: dict, task_id: str | None = None, session_id: str = "", **kwargs):
+def pre_tool_call(
+    tool_name: str,
+    args: dict,
+    task_id: str | None = None,
+    session_id: str = "",
+    turn_provenance: Any = None,
+    **kwargs,
+):
     if not enabled():
         return None
-    identity = _identity(task_id, session_id=session_id)
+    eff_tid, eff_sid = _effective_ids(task_id, session_id, turn_provenance)
+    identity = _identity(eff_tid or None, session_id=eff_sid)
     if identity is None:
         return None
     sup = supervisor()
@@ -899,10 +962,21 @@ def _raise_untrusted_contradiction(sup, identity, signal: dict[str, Any]) -> Non
     )
 
 
-def post_tool_call(*, tool_name: str, args: dict[str, Any], result: str, task_id: str = "", session_id: str = "", duration_ms: int = 0, **kwargs: Any) -> None:
+def post_tool_call(
+    *,
+    tool_name: str,
+    args: dict[str, Any],
+    result: str,
+    task_id: str = "",
+    session_id: str = "",
+    duration_ms: int = 0,
+    turn_provenance: Any = None,
+    **kwargs: Any,
+) -> None:
     if not enabled() or str(tool_name).startswith(_INTERNAL_PREFIXES):
         return
-    identity = _identity(task_id or None, session_id=session_id)
+    eff_tid, eff_sid = _effective_ids(task_id, session_id, turn_provenance)
+    identity = _identity(eff_tid or None, session_id=eff_sid)
     if identity is None:
         return
     try:
@@ -1300,11 +1374,20 @@ def api_request_error(*, task_id: str = "", session_id: str = "", error: Any = N
         pass
 
 
-def transform_tool_result(*, tool_name: str, result: str, task_id: str = "", session_id: str = "", **kwargs: Any):
+def transform_tool_result(
+    *,
+    tool_name: str,
+    result: str,
+    task_id: str = "",
+    session_id: str = "",
+    turn_provenance: Any = None,
+    **kwargs: Any,
+):
     """Inject at most one tiny hidden directive into the next model cycle."""
     if not enabled():
         return None
-    identity = _identity(task_id or None, session_id=session_id)
+    eff_tid, eff_sid = _effective_ids(task_id, session_id, turn_provenance)
+    identity = _identity(eff_tid or None, session_id=eff_sid)
     if identity is None:
         return None
     try:
@@ -1321,7 +1404,14 @@ def transform_tool_result(*, tool_name: str, result: str, task_id: str = "", ses
     return f"{result}\n\n[JEV SUPERVISORY DIRECTIVE]\n{text}"
 
 
-def pre_verify(*, task_id: str = "", session_id: str = "", **kwargs: Any):
+def pre_verify(
+    *,
+    task_id: str = "",
+    session_id: str = "",
+    turn_id: str = "",
+    turn_provenance: Any = None,
+    **kwargs: Any,
+):
     """Verify the locked DoD and let the controller own terminal completion.
 
     Dev15's invariant is stronger than dev14: once PASS is established, this hook
@@ -1332,7 +1422,8 @@ def pre_verify(*, task_id: str = "", session_id: str = "", **kwargs: Any):
     """
     if not enabled():
         return None
-    identity = _identity(task_id or None, session_id=session_id)
+    eff_tid, eff_sid = _effective_ids(task_id, session_id, turn_provenance)
+    identity = _identity(eff_tid or None, session_id=eff_sid)
     if identity is None:
         return None
     # Without the controller dispatcher, preserve the dev14 authority fence. With
@@ -1341,10 +1432,12 @@ def pre_verify(*, task_id: str = "", session_id: str = "", **kwargs: Any):
     if not tool_dispatcher_available() and not _owns_kanban_terminal_authority():
         return None
     sup = supervisor()
+    tp = _active_v1_provenance(turn_provenance)
+    eff_turn_id = str(turn_id or kwargs.get("turn_id") or (tp.get("turn_id") if tp else "") or "")
     proposal = {
         "final_response": kwargs.get("final_response"),
         "response": kwargs.get("response"),
-        "turn_id": kwargs.get("turn_id"),
+        "turn_id": eff_turn_id or None,
         "exit_reason": kwargs.get("exit_reason"),
     }
 

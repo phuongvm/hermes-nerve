@@ -11,7 +11,7 @@ from typing import Any
 import uuid
 
 from .privacy import canonical_hash, redact
-from .progress_integrity import mutation_is_relevant, tool_kind
+from .progress_integrity import is_release_action, mutation_is_relevant, tool_kind
 
 ACCOUNTING_RECEIPT_SCHEMA = "hermes-nerve-accounting-receipt/v1"
 MAX_RETAINED_RECEIPTS = 256
@@ -111,6 +111,9 @@ def classify_operation_category(
     if stage == "post_tool" and verified_worktree_mutation:
         return "relevant_mutation" if (not trusted_intent or change_required) else "unrelated_mutation"
     kind = tool_kind(tool_name, args)
+    if kind == "mutation" and is_release_action(tool_name, args):
+        # Release verbs only move existing work; credit comes from disk-verified transitions.
+        return "read_or_inspect"
     if kind == "mutation":
         relevant = (not trusted_intent or change_required) and mutation_is_relevant(tool_name, args, requested_paths)
         return "relevant_mutation" if relevant else "unrelated_mutation"

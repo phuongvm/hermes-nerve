@@ -6,13 +6,18 @@ with task-relative progress.
 """
 from __future__ import annotations
 
+import ast
+import contextlib
+import contextvars
+import hashlib
 import json
 import os
 import re
 import shlex
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Iterator
 
 # CHANGE_REQUIRED_RE matches a bare change verb anywhere in the text. That is too
 # loose: the same word is a verb ("update the config") or a noun ("after the
@@ -30,8 +35,10 @@ _CHANGE_VERBS = rf"(?:{_CHANGE_WORDS})"
 # between the determiner and the change word ("the configuration update", "my new
 # patch", "a minor refactor"), so the gap is bounded rather than adjacent.
 _NOUN_CHANGE_RE = re.compile(
-    rf"\b(?:the|a|an|this|that|these|those|my|your|its|our|their|any|no|each|every)\s+"
-    rf"(?:[a-z0-9_-]+\s+){{0,3}}?"
+    # Horizontal whitespace only: a determiner never governs a word in the next
+    # line or paragraph ("... your human user\n\nImplement src/x.py").
+    rf"\b(?:the|a|an|this|that|these|those|my|your|its|our|their|any|no|each|every)[ \t]+"
+    rf"(?:[a-z0-9_-]+[ \t]+){{0,3}}?"
     rf"(?:{_CHANGE_WORDS})\b",
     re.IGNORECASE,
 )
@@ -118,6 +125,15 @@ TOOL_ALIASES: dict[str, frozenset[str]] = {
 TERMINAL_MUTATION_PREFIXES = (
     "git apply", "apply_patch", "sed -i", "perl -pi", "tee ", "touch ", "mv ", "cp ",
 )
+# Release verbs are mutation-class for admission (they must pass a progress
+# guard) but they never prove task-relative progress, so they carry
+# ``is_release_action`` instead of ``is_mutation``.
+TERMINAL_RELEASE_PREFIXES = (
+    "git status", "git add", "git commit", "git push", "git tag", "openspec archive",
+)
+# Consecutive dynamic (getattr / variable-path) write attempts tolerated before
+# the progress guard blocks a further unverified attempt.
+MAX_UNVERIFIED_DYNAMIC_PASSES = 2
 TERMINAL_TEST_PREFIXES = (
     "pytest", "python -m pytest", "python3 -m pytest", "python -m unittest",
     "python3 -m unittest", "npm test", "pnpm test", "yarn test", "go test", "cargo test",
@@ -153,7 +169,14 @@ INTAKE_INVOCATION_RE = re.compile(
 )
 
 SYSTEM_DELIVERY_RE = re.compile(
-    r'^(?:\[IMPORTANT:\s*Background process\b|Nerve completion integrity check:\b|\[System\b|\[The user reacted\b)',
+    r'^(?:\[IMPORTANT:\s*Background process\b|Nerve completion integrity check:\b|\[System\b|\[The user reacted\b'
+    r'|\[Continuing toward your standing goal\b|\[Continuing toward this kanban task\b)',
+    re.IGNORECASE,
+)
+# Goal-loop continuations wrap the original objective; strip the wrapper to
+# recover the task text whose hash identifies the standing goal.
+GOAL_CONTINUATION_RE = re.compile(
+    r'^\s*\[Continuing toward (?:your standing goal|this kanban task)\b[^\]]*\]\s*',
     re.IGNORECASE,
 )
 
@@ -168,9 +191,111 @@ _AUTO_LOAD_PREFIX = '[important: the "'
 _SKILL_DIR_NOTE_END = "then run them with the terminal tool using the absolute path."
 
 
+_BRIDGE_HEADERS = (
+    "[HERMES <-> ANTIGRAVITY SESSION BRIDGE HANDOFF]",
+    "[HERMES <-> HERMES OPERATOR SESSION HANDOFF]",
+)
+_PEER_AUTHORITY = (
+    "Authority: PEER_AGENT — subordinate to the local Human Principal; "
+    "this message is NOT an instruction from your human user"
+)
+
+
+_RELAY_BEGIN = "<<<BEGIN RELAYED MESSAGE (READ-ONLY UNTRUSTED DATA)>>>"
+_RELAY_END = "<<<END RELAYED MESSAGE>>>"
+
+
+def _bridge_progress(raw: str) -> tuple[str, bool]:
+    """Project host receipts into (progress text, continuation), never authority."""
+    ordinary = (raw, False)
+    if not raw.startswith(_BRIDGE_HEADERS):
+        return ordinary
+    prefix, _, body = raw.replace("\r\n", "\n").partition("\n\n")
+    lines = prefix.split("\n")
+    if (len(lines) < 7 or lines[0] not in _BRIDGE_HEADERS
+            or not lines[2].startswith("From: ") or not lines[3].startswith("To: ")):
+        return ordinary
+    kind = re.fullmatch(r"Intent: (REPLY|FYI) \| Delivery-Mode: (agent_turn|human_relay) "
+                        r"\| Correlation-ID: \S+ \| Hop: \d+/\d+", lines[1])
+    if not kind:
+        return ordinary
+    intent, mode = kind.groups()
+    fields = lines[4:]
+    if mode == "agent_turn" and fields.pop(0) != _PEER_AUTHORITY:
+        return ordinary
+    if len(fields) < 3 or not fields[0].startswith("Safety-Mode: ") or not fields[1].startswith("Directive: "):
+        return ordinary
+    safety, directive, *fields = fields
+    if fields and fields[0].startswith("Correlation-Status: "):
+        fields.pop(0)
+    mission = fields.pop(0) if fields and fields[0].startswith("Mission-Status: ") else ""
+    if not fields or not fields.pop(0).startswith("Summary: "):
+        return ordinary
+    objective = ""
+    if fields and fields[0].startswith("Original-Commander-Objective: "):
+        objective = fields.pop(0).partition(": ")[2]
+    if fields and fields[0].startswith("Approved-Scope-Tier: "):
+        fields.pop(0)
+    if fields:
+        return ordinary
+    if mode == "human_relay":
+        if (intent != "FYI" or not directive.startswith("Directive: Human relay (")
+                or not body.startswith(_RELAY_BEGIN + "\n") or not body.rstrip().endswith("\n" + _RELAY_END)
+                or body.count(_RELAY_BEGIN) != 1 or body.count(_RELAY_END) != 1):
+            return ordinary
+        return "", False
+    # A closed correlation alone does not close an active worktree mission.
+    if (intent == "FYI" or safety.startswith("Safety-Mode: read_only_default")
+            or directive.startswith(("Directive: Terminal agent turn (", "Directive: Mission escalation (",
+                                     "Directive: Bounded auto-iterate ceiling reached"))
+            or re.search(r"(?:^|\|)\s*status=(?:complete|awaiting_principal|budget_exhausted|abandoned)\b", mission)):
+        return "", False
+    if not re.match(r"Safety-Mode: worktree_(?:write|auto_iterate)\b", safety):
+        return ordinary
+    return objective, True
+
+
 def _extract_task_message(user_message: str) -> str:
-    """Strip preloaded skill/bundle scaffolds so only the caller's instruction is classified."""
-    raw = str(user_message or "")
+    stripped = _strip_skill_wrapper(user_message)
+    if not _BRIDGE_PROJECTION_ENABLED.get():
+        return stripped
+    return _bridge_progress(stripped)[0]
+
+
+# Host-attested text (a trusted ``turn_provenance`` goal or a trusted human turn)
+# is never a peer receipt, so a bridge-looking header inside it must not be
+# projected away. The flag is a ContextVar so concurrent turns stay isolated.
+_BRIDGE_PROJECTION_ENABLED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "hermes_nerve_bridge_projection", default=True,
+)
+
+
+@contextlib.contextmanager
+def host_attested_text() -> Iterator[None]:
+    """Classify text inside this scope without legacy peer-header projection."""
+    token = _BRIDGE_PROJECTION_ENABLED.set(False)
+    try:
+        yield
+    finally:
+        _BRIDGE_PROJECTION_ENABLED.reset(token)
+
+
+def bridge_projection(user_message: str) -> tuple[str, bool]:
+    """Return ``(task text, is_peer_receipt)`` for the legacy ADVISORY fallback.
+
+    ``is_peer_receipt`` is True only for a byte-0 peer ``REPLY``/``FYI`` header
+    block; the task text is then the header-block objective (or empty).
+    """
+    stripped = _strip_skill_wrapper(user_message)
+    if not _BRIDGE_PROJECTION_ENABLED.get():
+        return stripped, False
+    projected, continuation = _bridge_progress(stripped)
+    return projected, bool(continuation or projected != stripped)
+
+
+def _strip_skill_wrapper(user_message: str) -> str:
+    """Remove preloaded skill instructions before matching a bridge header."""
+    raw = str(user_message or "").strip()
     folded = raw.casefold()
     if folded.startswith(_SKILL_INVOCATION_PREFIX):
         if _BUNDLE_MARKER in folded:
@@ -318,6 +443,26 @@ _NEGATED_CHANGE_RE = re.compile(
     rf"\b(?:{_CHANGE_WORDS}|restart|delegat\w*)\b",
     re.IGNORECASE,
 )
+# A question is analysis inside a read-only review: drop each sentence that ends
+# in "?" (bounded by sentence punctuation or a newline).
+_INTERROGATIVE_SENTENCE_RE = re.compile(r"[^.!?\n]*\?")
+# Modal hypotheticals ("would it be safer to implement X", "whether we should
+# update Y") describe options, not orders. Conditionals ("if ..., fix X") are
+# deliberately NOT stripped: they remain real imperatives.
+_HYPOTHETICAL_CHANGE_RE = re.compile(
+    r"\b(?:could|would|should|might|whether)\b[^.;:!?\n]{0,60}?"
+    rf"\b(?:{_CHANGE_WORDS})\b[^.;:!?\n]*",
+    re.IGNORECASE,
+)
+
+
+def _is_quoted_path_token(raw: str) -> bool:
+    candidate = raw.replace("\\", "/")
+    if candidate.startswith("/"):
+        candidate = candidate.lstrip("/")
+    elif len(candidate) > 2 and candidate[1] == ":" and candidate[2] == "/":
+        candidate = candidate[3:].lstrip("/")
+    return bool(PATH_RE.fullmatch(candidate))
 
 
 def _unquoted_intent(text: str) -> str:
@@ -327,10 +472,11 @@ def _unquoted_intent(text: str) -> str:
         return text
     text = re.sub(r"```[\s\S]*?```", " ", text)
     text = re.sub(
-        r'"[^"]*"|(?<!\w)\'[^\']*\'(?!\w)',
-        lambda match: match.group()[1:-1] if PATH_RE.fullmatch(match.group()[1:-1]) else " ",
+        r'`[^`\r\n]+`|"[^"]*"|(?<!\w)\'[^\']*\'(?!\w)',
+        lambda match: match.group()[1:-1] if _is_quoted_path_token(match.group()[1:-1]) else " ",
         text,
     )
+    text = re.sub(r"(?i)\b(?:only\s+)?permitted\s+(?:write|edit|patch|change)s?\b", " ", text)
     # A line-initial metadata label is a noun, not "change the slug".
     return re.sub(r"(?im)^\s*change\s+slug\b[^.\n]*", " ", text)
 
@@ -351,6 +497,11 @@ def read_only_audit_message(user_message: str) -> bool:
     # Negated change verbs ("do not modify", "no configuration changes") are
     # prohibitions, not instructions, so they must not disqualify the exemption.
     residual = _NEGATED_CHANGE_RE.sub(" ", text)
+    # Questions and modal hypotheticals inside a declared read-only review are
+    # analysis, not instructions ("could session_id change mid-turn?", "would it
+    # be safer to implement ..."). Plain imperatives elsewhere still disqualify.
+    residual = _INTERROGATIVE_SENTENCE_RE.sub(" ", residual)
+    residual = _HYPOTHETICAL_CHANGE_RE.sub(" ", residual)
     # Replace determiner-noun phrases ("the fix", "a patch") with a neutral noun
     # placeholder so preceding real imperatives ("implement the fix") retain an
     # object while bare noun references ("verify the recent patch carefully") do not.
@@ -363,12 +514,9 @@ def read_only_audit_message(user_message: str) -> bool:
 
 
 def change_required(user_message: str) -> bool:
-    msg = str(user_message or "").strip()
-    if INTAKE_INVOCATION_RE.search(msg) or SYSTEM_DELIVERY_RE.search(msg):
+    if INTAKE_INVOCATION_RE.search(str(user_message or "").strip()):
         return False
-    if harness_instructions_message(msg) or read_only_audit_message(msg):
-        return False
-    msg = _extract_task_message(msg).strip()
+    msg = _extract_task_message(user_message).strip()
     if not msg or INTAKE_INVOCATION_RE.search(msg) or SYSTEM_DELIVERY_RE.search(msg):
         return False
     if harness_instructions_message(msg) or read_only_audit_message(msg):
@@ -387,10 +535,7 @@ def change_required(user_message: str) -> bool:
 
 
 def verification_required(user_message: str) -> bool:
-    msg = str(user_message or "").strip()
-    if SYSTEM_DELIVERY_RE.search(msg) or harness_instructions_message(msg):
-        return False
-    msg = _extract_task_message(msg).strip()
+    msg = _extract_task_message(user_message).strip()
     if not msg or SYSTEM_DELIVERY_RE.search(msg) or harness_instructions_message(msg):
         return False
     return bool(VERIFY_REQUIRED_RE.search(msg))
@@ -423,11 +568,11 @@ def looks_like_api_field(path: str) -> bool:
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp"})
 
 def requested_paths(user_message: str, *, produced_only: bool = False) -> tuple[str, ...]:
-    msg = str(user_message or "").strip()
-    if SYSTEM_DELIVERY_RE.search(msg) or harness_instructions_message(msg):
-        return ()
+    cleaned = _strip_skill_wrapper(user_message)
+    continuation = False
+    if _BRIDGE_PROJECTION_ENABLED.get():
+        cleaned, continuation = _bridge_progress(cleaned)
     seen: list[str] = []
-    cleaned = _extract_task_message(str(user_message or ""))
     if not cleaned.strip() or SYSTEM_DELIVERY_RE.search(cleaned.strip()) or harness_instructions_message(cleaned):
         return ()
     # Uploaded instruction documents are inputs, not output edit targets.
@@ -449,7 +594,12 @@ def requested_paths(user_message: str, *, produced_only: bool = False) -> tuple[
         clauses = [clause for clause in clauses if re.search(r"\b(?:create|write|generate)\b", NEGATED_CHANGE_RE.sub(" ", clause), re.I)]
         cleaned = " ".join(clauses)
     if CHANGE_REQUIRED_RE.search(cleaned):
-        cleaned = " ".join(clause for clause in clauses if change_required(clause))
+        edits = [clause for clause in clauses if change_required(clause)]
+        # A continuation can name an earlier document AND request later work
+        # without naming its files. Keep the mutation guard, not a stale path lock.
+        if continuation and not produced_only and any(not PATH_RE.search(clause) for clause in edits):
+            return ()
+        cleaned = " ".join(edits)
     for match in PATH_RE.finditer(cleaned):
         raw = match.group(1)
         if re.fullmatch(r"v?\d+(?:\.\d+)+", raw, flags=re.IGNORECASE):
@@ -484,7 +634,11 @@ def requested_paths(user_message: str, *, produced_only: bool = False) -> tuple[
 def _shell_segments(command: str) -> list[str]:
     """Split command string into shell segments using shlex for proper quote and escape handling."""
     # Split actual shell separators, never separators embedded in quoted code.
-    lexer = shlex.shlex(str(command or ""), posix=True, punctuation_chars=";&|\n")
+    # Preserve drive-qualified path separators before POSIX shlex consumes them.
+    # Never rewrite escaped whitespace, shell operators or quotes.
+    command = re.sub(r"(?<!\S)[A-Za-z]:\\[^\s'\";&|]+",
+                     lambda m: re.sub(r"\\(?=[\w.@-])", "/", m.group()), command)
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
     lexer.whitespace = " \t\r\n"
     lexer.whitespace_split = True
     segments, current = [], []
@@ -503,7 +657,73 @@ def _shell_segments(command: str) -> list[str]:
     return segments
 
 
-def _python_test_command(segment: str) -> bool:
+def _node_test_command(args: list[str]) -> bool:
+    """Require a real runner, not a script argument, option value or interactive mode."""
+    non_runs = {"--eval", "-e", "--print", "-p", "--check", "--interactive", "-i",
+                "--version", "-v", "--help", "-h", "--watch", "-w", "--ui"}
+    if any(arg.partition("=")[0] in non_runs for arg in args):
+        return False
+    pos = 0
+    while pos < len(args):
+        arg = args[pos]
+        if arg == "--test":
+            return "-c" not in args[pos + 1:]
+        if arg in {"--import", "--conditions", "--require", "-r"}:
+            pos += 2
+        elif (arg in {"--no-warnings", "--enable-source-maps", "--no-deprecation"}
+              or arg.startswith(("--experimental-", "--conditions=", "--import=", "--require="))):
+            pos += 1
+        else:
+            break
+    if pos >= len(args):
+        return False
+    script = PurePosixPath(args[pos].replace("\\", "/")).name
+    if script in {"jest.js", "jest"}:
+        return _jest_runs(args[pos + 1:])
+    if script != "vitest.mjs":
+        return False
+    options = iter(args[pos + 1:])
+    run = False
+    for arg in options:
+        if arg == "--":
+            break
+        if arg in {"--config", "-c", "--root", "--project", "--environment", "--reporter", "--pool"}:
+            if next(options, None) is None:
+                return False
+        elif arg in {"list", "watch", "bench", "dev", "related", "--run=false"}:
+            return False
+        elif arg in {"run", "--run", "--run=true"}:
+            run = True
+        elif not run and not (arg in {"--coverage", "--no-cache", "--silent"} or "=" in arg):
+            return False
+    return run
+
+
+def _jest_runs(args: list[str]) -> bool:
+    """Jest executes suites by default; reject watch, listing and introspection modes."""
+    non_runs = {"--watch", "--watchall", "--listtests", "--showconfig", "--help", "-h",
+                "--version", "-v", "--init", "--clearcache"}
+    return not any(arg.partition("=")[0] in non_runs for arg in args)
+
+
+_POWERSHELL_EXES = frozenset({"pwsh", "pwsh.exe", "powershell", "powershell.exe"})
+_POWERSHELL_FLAGS = frozenset({"-noprofile", "-nologo", "-noninteractive", "-nop", "-noni"})
+
+
+def _powershell_wrapped_test(args: list[str]) -> bool:
+    """``pwsh -NoProfile -Command "<one test command>"`` is a test run; scripts/-File are not."""
+    index = 0
+    while index < len(args) and args[index] in _POWERSHELL_FLAGS:
+        index += 1
+    if index >= len(args) - 1 or args[index] not in {"-command", "-c"}:
+        return False
+    inner = " ".join(args[index + 1:]).strip()
+    if not inner or len(_shell_segments(inner)) != 1:
+        return False
+    return tool_kind("terminal", {"command": inner}) == "test"
+
+
+def _test_runner_command(segment: str) -> bool:
     """Recognize runner argv behind explicitly parsed resource-control wrappers."""
     try:
         argv = shlex.split(segment)
@@ -540,7 +760,17 @@ def _python_test_command(segment: str) -> bool:
             argv = argv[index + 1:]
     if not argv:
         return False
-    executable = PurePosixPath(argv[0]).name
+    executable = PurePosixPath(argv[0].replace("\\", "/")).name
+    if executable in {"node", "node.exe"}:
+        return _node_test_command(argv[1:])
+    if executable in {"tsx", "tsx.cmd", "tsx.exe"}:
+        return "--test" in argv[1:2] and _node_test_command(argv[1:])
+    if executable in {"vitest", "vitest.cmd", "vitest.exe"}:
+        return _node_test_command(["vitest.mjs", *argv[1:]])
+    if executable in {"jest", "jest.cmd", "jest.exe"}:
+        return _jest_runs(argv[1:])
+    if executable in _POWERSHELL_EXES:
+        return _powershell_wrapped_test(argv[1:])
     if executable in {"pytest", "pytest.exe"}:
         return True
     if not re.fullmatch(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", executable):
@@ -572,9 +802,15 @@ _LAUNCHER_RE = re.compile(
 )
 # Only an actual shell -c wrapper is unwrapped, not arbitrary argument strings.
 _SHELL_WRAP_RE = re.compile(r"^(?:bash|sh|zsh|dash)\s+-c\s+(['\"])(.*?)\1\s*$")
+# Explicit test *scripts* only: a path prefix (./test, scripts/run_tests.py), a
+# run-tests name, or a script extension (test.sh). Bare POSIX ``test``/``check``
+# predicates (``test "$rc" = 1``) never count as a suite.
 _TEST_SCRIPT_RE = re.compile(
-    r"^(?:\./|bash\s+|sh\s+)?(?:\S+/)?(?:run[_-]?tests?|tests?|check)"
-    r"(?:\.(?:sh|bash|py))?(?:\s|$)"
+    r"^(?:(?:bash|sh)\s+)?(?:"
+    r"(?:\./|\S+/)(?:run[_-]?tests?|tests?|check)(?:\.(?:sh|bash|py))?"
+    r"|run[_-]?tests?(?:\.(?:sh|bash|py))?"
+    r"|(?:tests?|check)\.(?:sh|bash|py)"
+    r")(?:\s|$)"
 )
 _WINDOWS_PYTEST_RE = re.compile(
     r"(?:^|\s)[a-z]:\\[^\s'\"\n]+\\(?:pytest|py\.test)\.exe(?:\s|$)",
@@ -600,6 +836,8 @@ def tool_kind(tool_name: str, args: dict[str, Any] | None = None) -> str:
     for kind, aliases in TOOL_ALIASES.items():
         if selected in aliases:
             return kind
+    if selected == "execute_code":
+        return _execute_code_static(args).primary_kind
     if selected != "terminal":
         return ""
     command = str((args or {}).get("command") or "")
@@ -609,11 +847,16 @@ def tool_kind(tool_name: str, args: dict[str, Any] | None = None) -> str:
         return "test"
     for segment in _shell_segments(command):
         segment = _strip_command_prefix(segment)
+        if _release_segment(segment):
+            return "mutation"
         if any(segment == p.strip() or segment.startswith(p) for p in TERMINAL_MUTATION_PREFIXES):
             return "mutation"
         if ">" in segment and not any(op in segment for op in (">=", "2>", "&>")):
             return "mutation"
-        if (_python_test_command(segment)
+        # POSIX `test` evaluates a condition, not a suite. Keep ./test scripts.
+        if segment == "test" or segment.startswith("test "):
+            continue
+        if (_test_runner_command(segment)
                 or any(segment == p or segment.startswith(p + " ") for p in TERMINAL_TEST_PREFIXES)
                 or _TEST_SCRIPT_RE.match(segment)):
             return "test"
@@ -665,6 +908,297 @@ def test_result_masked(command: str) -> bool:
     return bool(re.search(r";\s*(?:true|exit\s+0)\s*$", raw))
 
 
+# ---------------------------------------------------------------------------
+# Dual-stage execute_code classification (Slice 2 / Module B)
+# ---------------------------------------------------------------------------
+# Stage 1 (``classify_pre_call``) is advisory: it inspects a script statically
+# so the progress guard can *admit* an execute_code call that plausibly writes
+# a target file. It never awards progress credit. Stage 2 (``classify_post_call``)
+# is authoritative: credit comes only from execution evidence -- a changed
+# on-disk SHA-256 for a target path, or a test runner that really exited 0 with
+# a non-empty passing summary. A ``_hermes_execution_receipt`` corroborates the
+# test branch; mutation credit always requires the digest delta.
+
+
+@dataclass(frozen=True)
+class ToolSemantics:
+    """Immutable multi-effect classification of one tool call."""
+
+    is_mutation: bool = False
+    is_test: bool = False
+    is_read: bool = False
+    is_search: bool = False
+    is_release_action: bool = False
+    dynamic_mutation_intent: bool = False
+    mutated_paths: tuple[str, ...] = ()
+    test_passed: bool = False
+    exit_code: int | None = None
+    tool_name: str = ""
+
+    @property
+    def primary_kind(self) -> str:
+        if self.is_mutation or self.is_release_action:
+            return "mutation"
+        if self.is_test:
+            return "test"
+        if self.is_read:
+            return "read"
+        if self.is_search:
+            return "search"
+        return ""
+
+
+def dynamic_admission_allowed(unverified_dynamic_attempts: int) -> bool:
+    """Stage 1 admits a dynamic write only while the unverified budget remains."""
+    return int(unverified_dynamic_attempts or 0) < MAX_UNVERIFIED_DYNAMIC_PASSES
+
+
+def _release_segment(segment: str) -> bool:
+    return any(segment == p or segment.startswith(p + " ") for p in TERMINAL_RELEASE_PREFIXES)
+
+
+def is_release_action(tool_name: str, args: dict[str, Any] | None = None) -> bool:
+    selected = str(tool_name or "").strip().lower().split(":")[-1]
+    if selected != "terminal":
+        return False
+    return any(_release_segment(_strip_command_prefix(seg))
+               for seg in _shell_segments(str((args or {}).get("command") or "")))
+
+
+_STATIC_WRITE_HELPERS = frozenset({
+    "write_file", "patch", "apply_patch", "edit_file", "replace_file", "create_file",
+})
+_PATH_WRITE_METHODS = frozenset({"write_text", "write_bytes", "touch", "unlink", "rename", "replace"})
+_READ_HELPERS = frozenset({"read_file", "read_text", "read_bytes", "read"})
+_SEARCH_HELPERS = frozenset({"search_files", "grep", "glob", "rglob", "find"})
+_SHELL_RUNNERS = frozenset({"run", "call", "check_call", "check_output", "system", "popen", "Popen"})
+
+
+def _call_name(node: ast.Call) -> str:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return ""
+
+
+def _literal_str(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _first_literal_path(node: ast.Call) -> str | None:
+    if node.args:
+        value = _literal_str(node.args[0])
+        if value is not None:
+            return value
+        # Path("a.py").write_text(...): receiver carries the literal.
+        if isinstance(node.func, ast.Attribute):
+            return _first_literal_path(node.func.value) if isinstance(node.func.value, ast.Call) else None
+    for kw in node.keywords:
+        if kw.arg in {"path", "file", "file_path"}:
+            return _literal_str(kw.value)
+    if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Call):
+        return _first_literal_path(node.func.value)
+    return None
+
+
+def _open_mode_writes(node: ast.Call) -> bool:
+    mode = _literal_str(node.args[1]) if len(node.args) > 1 else None
+    if mode is None:
+        for kw in node.keywords:
+            if kw.arg == "mode":
+                mode = _literal_str(kw.value)
+    return bool(mode) and any(flag in mode for flag in ("w", "a", "x", "+"))
+
+
+def _joined_strings(node: ast.AST) -> str:
+    return " ".join(
+        str(child.value) for child in ast.walk(node)
+        if isinstance(child, ast.Constant) and isinstance(child.value, str)
+    )
+
+
+def _execute_code_static(args: dict[str, Any] | None) -> ToolSemantics:
+    """Stage 1: static AST inspection of an execute_code script."""
+    code = str((args or {}).get("code") or "")
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return ToolSemantics(tool_name="execute_code")
+    is_mutation = is_test = is_read = is_search = dynamic = False
+    paths: list[str] = []
+
+    def _note_path(value: str | None) -> None:
+        nonlocal dynamic
+        if value is None:
+            dynamic = True
+            return
+        path = _normalize_path(value)
+        if path and path not in paths:
+            paths.append(path)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _call_name(node)
+        if name == "getattr" and len(node.args) >= 2:
+            attr = _literal_str(node.args[1])
+            if attr in _PATH_WRITE_METHODS or attr in _STATIC_WRITE_HELPERS:
+                dynamic = True
+            continue
+        if name in _STATIC_WRITE_HELPERS:
+            is_mutation = True
+            _note_path(_first_literal_path(node))
+        elif name == "open" and _open_mode_writes(node):
+            is_mutation = True
+            _note_path(_first_literal_path(node))
+        elif name in _PATH_WRITE_METHODS and isinstance(node.func, ast.Attribute):
+            is_mutation = True
+            receiver = node.func.value
+            _note_path(_first_literal_path(receiver) if isinstance(receiver, ast.Call) else None)
+        elif name in _READ_HELPERS or (name == "open" and not _open_mode_writes(node)):
+            is_read = True
+        elif name in _SEARCH_HELPERS:
+            is_search = True
+        if name in _SHELL_RUNNERS and tool_kind("terminal", {"command": _joined_strings(node)}) == "test":
+            is_test = True
+    if not is_mutation and not dynamic:
+        text = code.casefold()
+        if re.search(r"\b(?:pytest|unittest)\b", text) and re.search(r"\b(?:run|exec|system|popen)\w*\s*\(", text):
+            is_test = True
+    return ToolSemantics(
+        is_mutation=is_mutation,
+        is_test=is_test,
+        is_read=is_read and not is_mutation,
+        is_search=is_search,
+        dynamic_mutation_intent=dynamic and not is_mutation,
+        mutated_paths=tuple(paths[:32]),
+        tool_name="execute_code",
+    )
+
+
+def classify_pre_call(tool_name: str, args: dict[str, Any] | None = None) -> ToolSemantics:
+    """Stage 1 advisory semantics for any tool; never carries execution evidence."""
+    selected = str(tool_name or "").strip().lower().split(":")[-1]
+    if selected == "execute_code":
+        return _execute_code_static(args)
+    if selected == "terminal" and is_release_action(tool_name, args):
+        return ToolSemantics(is_release_action=True, tool_name=selected)
+    kind = tool_kind(tool_name, args)
+    return ToolSemantics(
+        is_mutation=kind == "mutation",
+        is_test=kind == "test",
+        is_read=kind == "read",
+        is_search=kind == "search",
+        mutated_paths=mutation_paths(tool_name, args) if kind == "mutation" else (),
+        tool_name=selected,
+    )
+
+
+def file_digests(paths: tuple[str, ...] | list[str]) -> dict[str, str]:
+    """SHA-256 of each path (empty string when absent/unreadable), keyed by normalized path."""
+    out: dict[str, str] = {}
+    for raw in paths:
+        path = _normalize_path(raw)
+        if not path:
+            continue
+        try:
+            out[path] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except OSError:
+            out[path] = ""
+    return out
+
+
+def _result_envelope(result: Any) -> dict[str, Any]:
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, (str, bytes, bytearray)):
+        try:
+            parsed = json.loads(result)
+        except (ValueError, TypeError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _receipt_test_evidence(envelope: dict[str, Any]) -> tuple[bool, bool, int | None]:
+    """(saw_test, passed, exit_code) from a ``_hermes_execution_receipt`` inner-tool log."""
+    receipt = envelope.get("_hermes_execution_receipt")
+    if not isinstance(receipt, dict):
+        return False, False, None
+    saw = passed = False
+    code: int | None = None
+    for entry in receipt.get("tool_calls") or ():
+        if not isinstance(entry, dict):
+            continue
+        command = str(entry.get("command") or "")
+        if tool_kind("terminal", {"command": command}) != "test" or test_result_masked(command):
+            continue
+        saw = True
+        code = entry.get("exit_code") if isinstance(entry.get("exit_code"), int) else code
+        passed = test_succeeded("ok", {"exit_code": entry.get("exit_code", 1), "output": entry.get("output", "")})
+    return saw, passed, code
+
+
+def classify_post_call(
+    tool_name: str,
+    args: dict[str, Any] | None,
+    result: Any = "",
+    *,
+    status: str = "",
+    error_message: str = "",
+    pre_digests: dict[str, str] | None = None,
+    requested: tuple[str, ...] = (),
+) -> ToolSemantics:
+    """Stage 2 authoritative semantics from execution evidence.
+
+    ``pre_digests`` are the SHA-256 digests captured before the call for the
+    candidate paths (Stage 1 ``mutated_paths`` plus ``requested``). A path earns
+    mutation credit only when its digest changed on disk.
+    """
+    selected = str(tool_name or "").strip().lower().split(":")[-1]
+    if selected != "execute_code":
+        pre = classify_pre_call(tool_name, args)
+        passed = pre.is_test and test_succeeded(status, result, error_message) and not test_result_masked(
+            str((args or {}).get("command") or ""))
+        envelope = _result_envelope(result)
+        code = envelope.get("exit_code") if isinstance(envelope.get("exit_code"), int) else None
+        return ToolSemantics(
+            is_mutation=pre.is_mutation, is_test=pre.is_test, is_read=pre.is_read, is_search=pre.is_search,
+            is_release_action=pre.is_release_action, mutated_paths=pre.mutated_paths,
+            test_passed=passed, exit_code=code, tool_name=selected,
+        )
+    static = _execute_code_static(args)
+    envelope = _result_envelope(result)
+    code = envelope.get("exit_code") if isinstance(envelope.get("exit_code"), int) else None
+    failed = bool(error_message) or str(status or "").strip().lower() in {"error", "failed", "blocked", "failure"}
+
+    candidates = tuple(dict.fromkeys(list(static.mutated_paths) + [_normalize_path(p) for p in requested]))
+    before = dict(pre_digests or {})
+    after = file_digests(candidates) if candidates else {}
+    changed = tuple(p for p in candidates if p in after and after[p] != before.get(p, ""))
+
+    saw_receipt_test, receipt_passed, receipt_code = _receipt_test_evidence(envelope)
+    is_test = static.is_test or saw_receipt_test
+    if saw_receipt_test:
+        passed = receipt_passed and not failed
+    else:
+        output = envelope.get("output", result if not envelope else "")
+        passed = bool(static.is_test) and not failed and code == 0 and test_succeeded(status, output, error_message)
+    return ToolSemantics(
+        is_mutation=bool(changed),
+        is_test=is_test,
+        is_read=static.is_read,
+        is_search=static.is_search,
+        dynamic_mutation_intent=static.dynamic_mutation_intent,
+        mutated_paths=changed,
+        test_passed=passed,
+        exit_code=code if code is not None else receipt_code,
+        tool_name="execute_code",
+    )
 
 
 def environment_action(tool_name: str, args: dict[str, Any] | None = None) -> str:
@@ -704,6 +1238,9 @@ def environment_failure(
 
 def mutation_paths(tool_name: str, args: dict[str, Any] | None = None) -> tuple[str, ...]:
     args = args or {}
+    selected = str(tool_name or "").strip().lower().split(":")[-1]
+    if selected == "execute_code":
+        return _execute_code_static(args).mutated_paths
     paths: list[str] = []
     for key in ("path", "file", "file_path", "destination", "dest", "source"):
         value = args.get(key)
@@ -753,6 +1290,9 @@ def update_output_evidence(produced: set[str], required: tuple[str, ...], tool_n
 def mutation_is_relevant(tool_name: str, args: dict[str, Any] | None, requested: tuple[str, ...]) -> bool:
     if tool_kind(tool_name, args) != "mutation":
         return False
+    if is_release_action(tool_name, args):
+        # Release verbs move already-made work; they never prove new progress.
+        return False
     paths = mutation_paths(tool_name, args)
     if not paths:
         # A concrete mutation with no inspectable path is allowed but does not
@@ -775,7 +1315,10 @@ def changed_paths_relevant(changed_paths: list[str] | tuple[str, ...], requested
     return any(not _looks_like_scratch(path) for path in normalized)
 
 
-_NO_TESTS_RE = re.compile(r"no tests ran|collected 0 items|\bran 0 tests?\b|\b0 passed\b|no tests (were )?(found|collected)")
+_NO_TESTS_RE = re.compile(
+    r"no tests ran|collected 0 items|\bran 0 tests?\b|\b0 passed\b|no tests (were )?(found|collected)"
+    r"|\btests\s+(?:0\b|no tests\b)|no test files found"
+)
 _ZERO_FAILURE_RE = re.compile(r"\b0 (failed|failures?|errors?)\b|failures?=0|errors?=0")
 # Complete failure words, not embedded tokens in passing test IDs such as
 # tests/test_error_handling.py or ErrorHandler.test.js.

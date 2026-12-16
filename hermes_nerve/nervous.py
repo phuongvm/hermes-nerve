@@ -51,12 +51,22 @@ from .privacy import canonical_hash, redact
 from .policy_memory import PolicyMemory, tool_wide_policy_reason
 from .provenance import execution_provenance
 from .progress_integrity import (
+    GOAL_CONTINUATION_RE,
+    _same_or_related,
+    bridge_projection,
     change_required as progress_change_required,
     changed_paths_relevant,
+    classify_post_call,
+    classify_pre_call,
+    dynamic_admission_allowed,
     environment_action,
     environment_failure,
+    file_digests,
+    host_attested_text,
     is_boot_or_skill_overhead,
+    is_release_action,
     mutation_is_relevant,
+    mutation_paths,
     update_output_evidence,
     requested_paths as progress_requested_paths,
     test_succeeded,
@@ -64,6 +74,18 @@ from .progress_integrity import (
     tool_kind,
     verification_required as progress_verification_required,
 )
+from .progress_guard import (
+    MAX_UNSUPERVISED_COMPLETION_NUDGES,
+    ProgressGuardStateMachine,
+)
+from .provenance_adapter import TurnProvenanceAdapter
+from .session_progress_ledger import (
+    TURN_OUTCOMES,
+    ProgressSnapshot,
+    SessionProgressLedger,
+    goal_hash as ledger_goal_hash,
+)
+from .target_scope import TargetScope, TargetScopeResolver
 from .router import (
     assess_event,
     decision_state_fingerprint,
@@ -155,6 +177,22 @@ _MAX_EXEMPT_BOOT_SKILL_ACTIONS = 16
 _MAX_BASELINE_TESTS_UNDER_STALL = 2
 _MAX_UNVERIFIED_WORKTREE_CANDIDATES_UNDER_STALL = 4
 _MAX_WORKTREE_PREP_UNDER_STALL = 2
+
+
+def _guard_kind(tool_name: str, args: dict[str, Any] | None) -> str:
+    """Progress-guard classification.
+
+    Release verbs (``git add``/``commit``/...) are mutation-class for admission in
+    ``progress_integrity.tool_kind`` but never prove task-relative progress here;
+    their credit comes only from disk-verified worktree transitions.
+    """
+    if is_release_action(tool_name, args):
+        return ""
+    return tool_kind(tool_name, args)
+
+
+def _is_execute_code(tool_name: str) -> bool:
+    return str(tool_name or "").strip().lower().rsplit(":", 1)[-1] == "execute_code"
 
 
 def _deterministic_failure_reason(status: str, result: str, error_message: str) -> str:
@@ -318,6 +356,9 @@ class AssignmentProgress:
     verified_worktree_paths: set[str] = field(default_factory=set)
     unverified_worktree_attempts_under_stall: int = 0
     worktree_prep_attempts_under_stall: int = 0
+    unverified_dynamic_attempts: int = 0
+    stall_override_attempts: int = 0
+    completion_nudges: int = 0
     observation_seq: int = 0
     admitted_prerequisite_calls: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_RETAINED_RECEIPTS))
     progress_blocked_calls: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_RETAINED_RECEIPTS))
@@ -363,15 +404,39 @@ class TurnState:
     pending_worktree_snapshots: dict[str, WorktreeSnapshot] = field(default_factory=dict)
     progress_challenge_issued: bool = False
     environment_failure_actions: deque = field(default_factory=lambda: deque(maxlen=8))
+    goal_hash: str = ""
+    inherited_from_ledger: bool = False
+    pending_digests: dict[str, dict[str, str]] = field(default_factory=dict)
+    turn_provenance_trust: str = "untrusted_legacy"
+    turn_provenance_disposition: str = "missing"
+    turn_posture: str = "open_turn"
+    execution_posture: str = ""
+    release_receipt_verified: bool = False
+    target_scope: TargetScope = field(default_factory=lambda: TargetScope(mode="OPEN"))
+    immediate_stall_block: bool = False
+    guard_phase: str = "OBSERVE"
 
 
 class NervousSystem:
-    def __init__(self, *, engine_factory: Callable[[], DecisionEngine] = DecisionEngine) -> None:
+    def __init__(self, *, engine_factory: Callable[[], DecisionEngine] = DecisionEngine,
+                 clock: Callable[[], float] | None = None) -> None:
         self._engine_factory = engine_factory
         self._config = NervousConfig()
         self._lock = threading.RLock()
         self._turns: dict[str, TurnState] = {}
         self._session_turn: dict[str, str] = {}
+        self._clock = clock or time.time
+        self._ledger = SessionProgressLedger(clock=self._clock)
+        self._last_turn_outcome: dict[str, str] = {}
+        self._provenance_adapter = TurnProvenanceAdapter()
+        self._scope_resolver = TargetScopeResolver()
+        self._guard_machine = ProgressGuardStateMachine(
+            challenge_after=_PROGRESS_CHALLENGE_AFTER,
+            block_after=_PROGRESS_BLOCK_AFTER,
+            max_worktree_prep=_MAX_WORKTREE_PREP_UNDER_STALL,
+            max_baseline_tests=_MAX_BASELINE_TESTS_UNDER_STALL,
+            max_worktree_candidates=_MAX_UNVERIFIED_WORKTREE_CANDIDATES_UNDER_STALL,
+        )
         self._assignment_progress: WeakKeyDictionary = WeakKeyDictionary()
         self._observation_seq: int = 0
         self._recent_receipts: deque[dict[str, Any]] = deque(maxlen=MAX_RETAINED_RECEIPTS)
@@ -1009,10 +1074,89 @@ class NervousSystem:
                     return self._turns.get(mapped)
         return None
 
+    def rebind_session(self, old_id: str, new_id: str) -> bool:
+        """Atomically move an active turn across compression segment rotation (B2)."""
+        old_sid = str(old_id or "").strip()
+        new_sid = str(new_id or "").strip()
+        if not old_sid or not new_sid or old_sid == new_sid:
+            return False
+        rebound_tid = ""
+        with self._lock:
+            tid = self._session_turn.get(old_sid)
+            if not tid:
+                return False
+            state = self._turns.get(tid)
+            if state is None or state.finished:
+                return False
+            existing_tid = self._session_turn.get(new_sid)
+            if existing_tid and existing_tid != tid:
+                existing = self._turns.get(existing_tid)
+                if existing is not None and not existing.finished:
+                    return False
+            self._session_turn.pop(old_sid, None)
+            self._session_turn[new_sid] = tid
+            state.session_id = new_sid
+            if old_sid in self._last_turn_outcome and new_sid not in self._last_turn_outcome:
+                self._last_turn_outcome[new_sid] = self._last_turn_outcome.pop(old_sid)
+            self._metrics["sessions_rebound"] += 1
+            rebound_tid = tid
+        self._log("session_rebound", {"old_session_id": old_sid, "new_session_id": new_sid, "turn_id": rebound_tid})
+        return True
+
+    def _maybe_rebind_from_provenance(self, turn_provenance: Any, *, session_id: str = "", turn_id: str = "") -> str:
+        """Auto-rebind when an active v1 turn_provenance names a rotated previous_session_id."""
+        sid = str(session_id or "")
+        if not isinstance(turn_provenance, dict):
+            return sid
+        if type(turn_provenance.get("schema_version")) is not int or turn_provenance.get("schema_version") != 1:
+            return sid
+        if turn_provenance.get("authority_active") is not True:
+            return sid
+        tp_sid = turn_provenance.get("session_id")
+        prev_sid = turn_provenance.get("previous_session_id")
+        tp_tid = turn_provenance.get("turn_id")
+        if (
+            type(tp_sid) is str and tp_sid.strip()
+            and type(prev_sid) is str and prev_sid.strip()
+            and prev_sid != tp_sid
+            and type(tp_tid) is str and tp_tid.strip()
+        ):
+            if sid and sid not in {tp_sid, prev_sid}:
+                return sid
+            expected_tid = str(turn_id or tp_tid)
+            can_rebind = False
+            with self._lock:
+                mapped_tid = self._session_turn.get(prev_sid)
+                if mapped_tid and (not expected_tid or mapped_tid == expected_tid):
+                    can_rebind = True
+            if can_rebind and self.rebind_session(prev_sid, tp_sid):
+                return tp_sid
+        return sid
+
+    def _is_mutation_relevant(
+        self,
+        tool_name: str,
+        args: dict[str, Any] | None,
+        target_scope: TargetScope,
+        requested_paths: tuple[str, ...],
+    ) -> bool:
+        """Evaluate mutation relevance strictly outside self._lock (authorization -> TargetScope)."""
+        if _guard_kind(tool_name, args) != "mutation":
+            return False
+        paths = mutation_paths(tool_name, args)
+        if not paths:
+            return not requested_paths and not target_scope.authorized_roots and target_scope.mode != "PINNED"
+        return self._scope_resolver.evaluate(paths, target_scope).relevant
+
     def start_turn(self, *, user_message: str, session_id: str = "", turn_id: str = "",
-                   parent_session_id: str = "", task_intent: Any = None) -> str:
+                   parent_session_id: str = "", task_intent: Any = None,
+                   turn_provenance: Any = None) -> str:
         if not self._config.enabled:
             return turn_id or ""
+        tid = str(turn_id or uuid.uuid4().hex)
+        effective_sid = self._maybe_rebind_from_provenance(
+            turn_provenance, session_id=str(session_id or ""), turn_id=tid,
+        )
         intent_message = user_message
         assignment_id = ""
         disposition = "missing" if task_intent is None else "invalid"
@@ -1024,29 +1168,114 @@ class NervousSystem:
             else:
                 # Object identity ties the hook value to the active native scope;
                 # a copied dataclass or dict is not host provenance.
-                current = current_task_intent(session_id, parent_session_id)
+                current = current_task_intent(effective_sid, parent_session_id)
                 if current is not None and task_intent is current:
                     intent_message = current.goal_text
                     assignment_id = current.assignment_id
                     disposition = "trusted"
         self._ensure_worker()
-        tid = str(turn_id or uuid.uuid4().hex)
-        authorized_wts = extract_worktree_targets(intent_message)
+        continuation = False
+        classify_input = intent_message
+        if disposition != "trusted" and bool(GOAL_CONTINUATION_RE.match(str(classify_input or ""))):
+            continuation = True
+            classify_input = GOAL_CONTINUATION_RE.sub("", str(classify_input or ""), count=1)
+        policy = self._provenance_adapter.normalize(
+            user_message=classify_input,
+            turn_provenance=turn_provenance,
+            session_id=effective_sid,
+            turn_id=tid,
+        )
+        if policy.trusted and policy.session_id:
+            effective_sid = policy.session_id
+        if disposition == "trusted":
+            change_req = progress_change_required(intent_message)
+            verify_req = progress_verification_required(intent_message)
+            raw_req_paths = progress_requested_paths(intent_message)
+            authorized_wts = extract_worktree_targets(intent_message)
+            target_scope = self._scope_resolver.resolve(
+                task_text=intent_message,
+                requested_paths=raw_req_paths,
+                change_required=change_req,
+                explicit_pinned_paths=policy.explicit_pinned_paths if policy.trusted else (),
+                authorized_roots=policy.authorized_roots if policy.trusted else (),
+                authorized_worktrees=authorized_wts,
+                trusted_task_intent=True,
+            )
+            req_paths = raw_req_paths
+            req_outputs = progress_requested_paths(intent_message, produced_only=True)
+            goal_text_for_hash = intent_message
+        elif policy.trusted:
+            change_req = policy.change_required
+            verify_req = policy.verification_required
+            goal_text_for_hash = policy.goal_source_text
+            if change_req and goal_text_for_hash:
+                with host_attested_text():
+                    raw_req_paths = progress_requested_paths(goal_text_for_hash)
+                    authorized_wts = extract_worktree_targets(goal_text_for_hash)
+            else:
+                raw_req_paths = ()
+                authorized_wts = ()
+            force_advisory = policy.execution_posture == "authorized_worktree_apply" or policy.principal_kind == "peer_bridge"
+            target_scope = self._scope_resolver.resolve(
+                task_text=goal_text_for_hash,
+                requested_paths=raw_req_paths,
+                change_required=change_req,
+                explicit_pinned_paths=policy.explicit_pinned_paths,
+                authorized_roots=policy.authorized_roots,
+                authorized_worktrees=authorized_wts,
+                advisory=force_advisory,
+            )
+            req_paths = target_scope.pinned_paths if target_scope.mode == "PINNED" else ()
+            if change_req and not assignment_id:
+                assignment_id = f"tp:{tid}"
+            if target_scope.mode == "PINNED" and goal_text_for_hash:
+                with host_attested_text():
+                    req_outputs = progress_requested_paths(goal_text_for_hash, produced_only=True)
+            else:
+                req_outputs = ()
+        else:
+            change_req = policy.change_required
+            verify_req = policy.verification_required
+            goal_text_for_hash = classify_input
+            raw_req_paths = progress_requested_paths(classify_input) if change_req else ()
+            authorized_wts = extract_worktree_targets(classify_input) if change_req else ()
+            _, is_bridge_receipt = bridge_projection(classify_input)
+            target_scope = self._scope_resolver.resolve(
+                task_text=policy.goal_source_text or classify_input,
+                requested_paths=raw_req_paths,
+                change_required=change_req,
+                authorized_worktrees=authorized_wts,
+                advisory=bool(is_bridge_receipt and not raw_req_paths),
+            )
+            req_paths = target_scope.pinned_paths if target_scope.mode == "PINNED" else ()
+            req_outputs = ()
+        immediate_block = self._guard_machine.uses_immediate_block(
+            trusted_task_intent=(disposition == "trusted"),
+            has_pinned_target=target_scope.has_pinned_target,
+        )
         with self._lock:
             state = TurnState(
                 turn_id=tid,
-                session_id=str(session_id or ""),
+                session_id=effective_sid,
                 user_message_hash=canonical_hash(user_message),
                 recent_events=deque(maxlen=self._config.retain_recent_events),
                 pending_batch=deque(maxlen=self._config.retain_recent_events),
-                change_required=progress_change_required(intent_message),
-                verification_required=progress_verification_required(intent_message),
-                requested_paths=progress_requested_paths(intent_message),
+                change_required=change_req,
+                verification_required=verify_req,
+                requested_paths=req_paths,
                 task_intent_disposition=disposition, assignment_id=assignment_id,
                 parent_session_id=str(parent_session_id or ""),
                 task_intent_ref=weakref_ref(task_intent) if disposition == "trusted" else None,
-                required_outputs=progress_requested_paths(intent_message, produced_only=True) if disposition == "trusted" else (),
+                required_outputs=req_outputs,
                 authorized_worktrees=authorized_wts,
+                goal_hash=ledger_goal_hash(goal_text_for_hash),
+                turn_provenance_trust=policy.trust,
+                turn_provenance_disposition=policy.disposition,
+                turn_posture=policy.posture,
+                execution_posture=policy.execution_posture,
+                release_receipt_verified=policy.release_receipt_verified if policy.trusted else False,
+                target_scope=target_scope,
+                immediate_stall_block=immediate_block,
             )
             first_assignment_turn = False
             if disposition == "trusted":
@@ -1055,13 +1284,32 @@ class NervousSystem:
                 if (state.change_required and state.progress.tool_actions >= _PROGRESS_CHALLENGE_AFTER
                         and not state.progress.relevant_mutation_attempts):
                     self._activate_progress_stall_replan(state, tid)
+            state.guard_phase = self._guard_machine.initial_phase(
+                change_required=state.change_required,
+                immediate_block=state.immediate_stall_block,
+                tool_actions=state.progress.tool_actions,
+                relevant_mutation_attempts=state.progress.relevant_mutation_attempts,
+            )
             self._turns[tid] = state
-            if session_id:
-                self._session_turn[str(session_id)] = tid
+            if effective_sid:
+                self._session_turn[effective_sid] = tid
             self._metrics["turns_started"] += 1
         if first_assignment_turn and state.change_required:
-            self._initialize_preparation(task_intent, session_id, state.requested_paths)
-        self._log("turn_start", {"turn_id": tid, "session_id": session_id, "prompt_sha256": state.user_message_hash})
+            self._initialize_preparation(task_intent, effective_sid, state.requested_paths)
+        if disposition != "trusted":
+            # Trusted assignments already persist progress per host record.
+            self._inherit_ledger_progress(state, continuation=continuation)
+            with self._lock:
+                state.guard_phase = self._guard_machine.initial_phase(
+                    change_required=state.change_required,
+                    immediate_block=state.immediate_stall_block,
+                    tool_actions=state.progress.tool_actions,
+                    relevant_mutation_attempts=state.progress.relevant_mutation_attempts,
+                )
+        self._log("turn_start", {"turn_id": tid, "session_id": effective_sid, "prompt_sha256": state.user_message_hash,
+                                 "inherited_from_ledger": state.inherited_from_ledger,
+                                 "turn_provenance_trust": state.turn_provenance_trust,
+                                 "target_scope_mode": state.target_scope.mode})
         if self._config.admission_enabled and _is_trivial_ack(user_message):
             # Skip the admission provider call, but stay armed at WATCH rather than OFF: a bare
             # "yes" can approve a risky action proposed last turn, and WATCH still promotes to ON
@@ -1082,6 +1330,74 @@ class NervousSystem:
                 state.admission = "ON"
                 self._metrics["admission_on"] += 1
         return tid
+
+    def _inherit_ledger_progress(self, state: TurnState, *, continuation: bool) -> None:
+        """Carry verified progress across a transport/watchdog drop; purge on any drift.
+
+        Ledger evidence is turn-progress evidence only. It never authorizes a
+        release (no self-authorization from ``repo_tree_sha``).
+        """
+        if not state.session_id:
+            return
+        try:
+            if self._ledger.lookup(state.session_id) is None:
+                return
+            snapshot = ProgressSnapshot(goal_hash=state.goal_hash, requested_paths=state.requested_paths)
+            record, reason = self._ledger.inherit(
+                session_id=state.session_id, snapshot=snapshot, continuation=continuation,
+            )
+        except Exception as exc:  # ledger corruption must never block a turn
+            self._log("ledger_error", {"turn_id": state.turn_id, "error": str(exc)[:300]})
+            return
+        if record is None:
+            if reason != "no-record":
+                with self._lock:
+                    self._metrics["ledger_invalidations"] += 1
+                    self._metrics[f"ledger_invalidation_{reason.replace('-', '_')}"] += 1
+                self._log("ledger_invalidated", {"turn_id": state.turn_id, "session_id": state.session_id, "reason": reason})
+            return
+        with self._lock:
+            state.progress.relevant_mutation_attempts = record.relevant_mutation_attempts
+            state.progress.successful_relevant_mutations = record.relevant_mutation_attempts
+            state.progress.verified_test_passes = record.verified_test_passes
+            state.inherited_from_ledger = True
+            self._metrics["ledger_inheritances"] += 1
+        self._log("ledger_inherited", {
+            "turn_id": state.turn_id, "session_id": state.session_id, "from_turn_id": record.turn_id,
+            "last_turn_outcome": record.last_turn_outcome,
+            "relevant_mutation_attempts": record.relevant_mutation_attempts,
+            "verified_test_passes": record.verified_test_passes,
+        })
+
+    @staticmethod
+    def _execute_code_relevant(mutated_paths: tuple[str, ...], requested: tuple[str, ...]) -> bool:
+        """Relevance of a digest-verified execute_code write."""
+        if requested:
+            return any(_same_or_related(path, target) for path in mutated_paths for target in requested)
+        return changed_paths_relevant(list(mutated_paths), ())
+
+    def _seal_turn_progress(self, seal: dict[str, Any]) -> None:
+        """Persist a finished turn's verified counters under its composite ledger key (outside self._lock)."""
+        sid = seal["session_id"]
+        try:
+            if seal["relevant_mutation_attempts"] <= 0 and seal["verified_test_passes"] <= 0:
+                self._ledger.invalidate(sid)
+                return
+            snapshot = ProgressSnapshot(goal_hash=seal["goal_hash"], requested_paths=seal["requested_paths"])
+            self._ledger.record(
+                session_id=sid, turn_id=seal["turn_id"], snapshot=snapshot,
+                relevant_mutation_attempts=seal["relevant_mutation_attempts"],
+                verified_test_passes=seal["verified_test_passes"], last_turn_outcome=seal["outcome"],
+            )
+        except Exception as exc:
+            self._log("ledger_error", {"turn_id": seal["turn_id"], "error": str(exc)[:300]})
+
+    def abort_turn(self, *, turn_id: str = "", session_id: str = "", outcome: str = "TRANSPORT_ABORTED") -> None:
+        """Terminate a turn cut short by transport, watchdog, or the user, preserving verified progress."""
+        selected = str(outcome or "").strip().upper()
+        if selected not in TURN_OUTCOMES or selected == "COMPLETED":
+            selected = "TRANSPORT_ABORTED"
+        self._finish_turn(turn_id=turn_id, session_id=session_id, assistant_response="", outcome=selected)
 
     def _initialize_preparation(
         self, task_intent: Any, session_id: str, requested_paths: tuple[str, ...],
@@ -1507,27 +1823,18 @@ class NervousSystem:
         self._recent_challenges.append(challenge.as_dict())
         self._log(source.replace("-", "_"), {**directive.as_dict(), "repeat_count": episode.count})
 
-    def _activate_progress_stall_replan(self, state: TurnState, event_id: str) -> None:
+    def _issue_progress_challenge_locked(self, state: TurnState, event_id: str, *, decision_id: str = "") -> str:
         if state.progress_challenge_issued or state.progress.relevant_mutation_attempts:
-            return
-        decision_id = f"local-{uuid.uuid4().hex}"
+            return decision_id
+        dec_id = decision_id or f"local-{uuid.uuid4().hex}"
         reason = f"local-progress-stall:{state.progress.tool_actions}-actions-without-relevant-mutation"
-        directive = ControlDirective(
-            decision_id=decision_id,
-            event_id=event_id,
-            control="REPLAN",
-            confidence=1.0,
-            source="local-progress-stall",
-            reason="implementation task exceeded investigation budget without task-relative progress",
-            created_at=self._now(),
-        )
         challenge = Challenge(
             challenge_id=uuid.uuid4().hex,
-            decision_id=decision_id,
+            decision_id=dec_id,
             turn_id=state.turn_id,
             event_id=event_id,
-            state_version=state.last_state_version,
-            decision_version=decision_id,
+            state_version="",
+            decision_version=dec_id,
             hermes_decision="CONTINUE_INVESTIGATION",
             jev_decision="REPLAN",
             confidence=1.0,
@@ -1535,14 +1842,31 @@ class NervousSystem:
             reason=reason,
             created_at=self._now(),
         )
-        state.progress.unverified_worktree_attempts_under_stall = 0
-        self._activate_control(state, directive)
         state.progress_challenge_issued = True
         state.pending_challenges.append(challenge)
         state.challenge_count += 1
-        self._metrics["progress_stall_replans"] += 1
         self._metrics["challenges_created"] += 1
         self._recent_challenges.append(challenge.as_dict())
+        return dec_id
+
+    def _activate_progress_stall_control_locked(self, state: TurnState, event_id: str, *, decision_id: str = "") -> str:
+        if state.progress.relevant_mutation_attempts:
+            return decision_id
+        if state.active_control is not None and state.active_control.source == "local-progress-stall":
+            return state.active_control.decision_id
+        dec_id = decision_id or f"local-{uuid.uuid4().hex}"
+        directive = ControlDirective(
+            decision_id=dec_id,
+            event_id=event_id,
+            control="REPLAN",
+            confidence=1.0,
+            source="local-progress-stall",
+            reason="implementation task exceeded investigation budget without task-relative progress",
+            created_at=self._now(),
+        )
+        state.progress.unverified_worktree_attempts_under_stall = 0
+        self._activate_control(state, directive)
+        self._metrics["progress_stall_replans"] += 1
         self._log("progress_stall_replan", {
             "turn_id": state.turn_id,
             "session_id": state.session_id,
@@ -1550,8 +1874,16 @@ class NervousSystem:
             "mutation_attempts": state.progress.mutation_attempts,
             "relevant_mutation_attempts": state.progress.relevant_mutation_attempts,
             "requested_paths": list(state.requested_paths),
-            "decision_id": decision_id,
+            "decision_id": dec_id,
         })
+        return dec_id
+
+    def _activate_progress_stall_replan(self, state: TurnState, event_id: str) -> None:
+        if state.progress.relevant_mutation_attempts:
+            return
+        decision_id = f"local-{uuid.uuid4().hex}"
+        self._issue_progress_challenge_locked(state, event_id, decision_id=decision_id)
+        self._activate_progress_stall_control_locked(state, event_id, decision_id=decision_id)
 
     def _activate_environment_thrash_replan(self, state: TurnState, event_id: str) -> None:
         decision_id = f"local-{uuid.uuid4().hex}"
@@ -1807,10 +2139,14 @@ class NervousSystem:
             }
         raw_error_type = str(kwargs.get("error_type") or "")
         raw_call_id_early = str(kwargs.get("tool_call_id") or "")
+        obs_turn_id = str(kwargs.get("turn_id") or "")
+        obs_session_id = self._maybe_rebind_from_provenance(
+            kwargs.get("turn_provenance"), session_id=str(kwargs.get("session_id") or ""), turn_id=obs_turn_id,
+        )
         if status == "blocked" and raw_error_type.startswith("prerequisite_"):
             # The host refused prerequisite dispatch. Count the observation, not a tool failure.
             state = self._resolve_turn(
-                turn_id=str(kwargs.get("turn_id") or ""), session_id=str(kwargs.get("session_id") or ""),
+                turn_id=obs_turn_id, session_id=obs_session_id,
             )
             if state is not None:
                 prereq_snap = self._snapshot_prerequisite_capacity(state)
@@ -1834,7 +2170,7 @@ class NervousSystem:
             return {"accepted": True, "forwarded": False, "reason": raw_error_type}
         if status == "blocked" and raw_error_type == "plugin_block" and raw_call_id_early:
             state = self._resolve_turn(
-                turn_id=str(kwargs.get("turn_id") or ""), session_id=str(kwargs.get("session_id") or ""),
+                turn_id=obs_turn_id, session_id=obs_session_id,
             )
             if state is not None:
                 prereq_snap = self._snapshot_prerequisite_capacity(state)
@@ -1845,7 +2181,7 @@ class NervousSystem:
                     if raw_call_id_early in state.progress.progress_blocked_calls:
                         state.progress.progress_blocked_calls.remove(raw_call_id_early)
                         self_progress_block = True
-                        state.progress.tool_actions += 1
+                        # Preserve the denial receipt, but no tool actually ran.
                         receipt = self._try_build_receipt_locked(
                             state,
                             stage="post_tool",
@@ -1890,14 +2226,17 @@ class NervousSystem:
         deterministic_reason = _deterministic_failure_reason(status, result, error_message) if is_failure else ""
         policy_memory_reason = tool_wide_policy_reason(tool_name, status, result, error_message) if is_failure else ""
         env_failure = environment_failure(tool_name, args, status, result, error_message)
-        state = self._resolve_turn(turn_id=str(kwargs.get("turn_id") or ""), session_id=str(kwargs.get("session_id") or ""))
+        state = self._resolve_turn(turn_id=obs_turn_id, session_id=obs_session_id)
         post_receipt: dict[str, Any] | None = None
         verified_wt_log_payload: dict[str, Any] | None = None
         active_blocking = False
+        verification_disproved = False
+        ledger_invalidate_sid = ""
         if state is not None:
             prereq_snap = self._snapshot_prerequisite_capacity(state)
             pending_snapshot: WorktreeSnapshot | None = None
             req_paths_for_wt: tuple[str, ...] = ()
+            pending_digest_map: dict[str, str] | None = None
             with self._lock:
                 if state.pending_worktree_snapshots:
                     if raw_call_id and raw_call_id in state.pending_worktree_snapshots:
@@ -1905,12 +2244,34 @@ class NervousSystem:
                     else:
                         pending_snapshot = state.pending_worktree_snapshots.pop(f"fp:{action_fp}", None)
                 req_paths_for_wt = state.requested_paths
+                scope_for_obs = state.target_scope
+                if _is_execute_code(tool_name) and raw_call_id:
+                    pending_digest_map = state.pending_digests.pop(raw_call_id, None)
+            raw_result_value = kwargs.get("result") if kwargs.get("result") is not None else result
+            exec_semantics = None
+            exec_mut_relevant = False
+            if _is_execute_code(tool_name):
+                exec_semantics = classify_post_call(
+                    tool_name, args, raw_result_value, status=status, error_message=error_message,
+                    pre_digests=pending_digest_map,
+                    requested=req_paths_for_wt,
+                )
+                if exec_semantics.is_mutation:
+                    exec_mut_relevant = bool(
+                        exec_semantics.mutated_paths
+                        and self._scope_resolver.evaluate(exec_semantics.mutated_paths, scope_for_obs).relevant
+                    )
+            direct_mut_relevant = (
+                self._is_mutation_relevant(tool_name, args, scope_for_obs, req_paths_for_wt)
+                if exec_semantics is None and _guard_kind(tool_name, args) == "mutation"
+                else False
+            )
             worktree_transition = None
+            wt_scope_ok = True
             if pending_snapshot is not None:
-                raw_result_payload = kwargs.get("result") if kwargs.get("result") is not None else result
                 cmd_ok = (not is_failure) and terminal_command_succeeded(
                     status=status,
-                    result=raw_result_payload,
+                    result=raw_result_value,
                     error_message=error_message,
                     exit_code=exit_code,
                 )
@@ -1919,6 +2280,9 @@ class NervousSystem:
                     command_succeeded=cmd_ok,
                     requested_paths=req_paths_for_wt,
                 )
+                if worktree_transition is not None and worktree_transition.verified and scope_for_obs.authorized_roots:
+                    full_wt_paths = [os.path.join(worktree_transition.toplevel, vp) for vp in worktree_transition.verified_paths]
+                    wt_scope_ok = self._scope_resolver.evaluate(full_wt_paths, scope_for_obs).relevant
             with self._lock:
                 boot_skill_exempt = (
                     not is_failure
@@ -1931,22 +2295,55 @@ class NervousSystem:
                     state.progress.exempt_boot_skill_fps.add(action_fp)
                 else:
                     state.progress.tool_actions += 1
-                kind = tool_kind(tool_name, args)
+                kind = _guard_kind(tool_name, args)
                 is_prereq = (
                     bool(raw_call_id and raw_call_id in state.progress.admitted_prerequisite_calls)
                     or str(kwargs.get("error_type") or "").startswith("prerequisite_")
                 )
                 guard_disp = "prerequisite_observed" if is_prereq else "observed"
                 verified_wt_mutation = False
-                if kind == "mutation":
+                if exec_semantics is not None:
+                    if exec_semantics.is_mutation:
+                        state.progress.mutation_attempts += 1
+                        if state.required_outputs and not is_failure:
+                            for target in state.required_outputs:
+                                if changed_paths_relevant(list(exec_semantics.mutated_paths), (target,)):
+                                    state.progress.produced_outputs.add(target)
+                        if (state.task_intent_disposition != "trusted" or state.change_required) and exec_mut_relevant:
+                            state.progress.relevant_mutation_attempts += 1
+                            if not is_failure:
+                                state.progress.successful_relevant_mutations += 1
+                            if state.active_control is not None and state.active_control.source == "local-progress-stall":
+                                self._metrics["controls_followed"] += 1
+                                self._record_control_lifecycle(
+                                    state, state.active_control, stage="next_action", disposition="followed",
+                                    proposed_action_fingerprint=action_fp,
+                                )
+                                state.active_control = None
+                    elif exec_semantics.dynamic_mutation_intent:
+                        state.progress.unverified_dynamic_attempts += 1
+                        self._metrics["progress_unverified_dynamic_attempts"] += 1
+                    if exec_semantics.is_test:
+                        if exec_semantics.test_passed:
+                            state.progress.verified_test_passes += 1
+                        elif exec_semantics.exit_code not in (None, 0) or is_failure:
+                            verification_disproved = True
+                elif kind == "mutation":
                     state.progress.mutation_attempts += 1
                     if state.required_outputs and not is_failure and status.lower() in {"ok", "success", "passed"}:
                         update_output_evidence(state.progress.produced_outputs, state.required_outputs, tool_name, args)
-                    if (state.task_intent_disposition != "trusted" or state.change_required) and mutation_is_relevant(tool_name, args, state.requested_paths):
+                    if (state.task_intent_disposition != "trusted" or state.change_required) and direct_mut_relevant:
                         state.progress.relevant_mutation_attempts += 1
                         if not is_failure and status.lower() in {"ok", "success", "passed"}:
                             state.progress.successful_relevant_mutations += 1
-                elif worktree_transition is not None and worktree_transition.verified:
+                            if state.active_control is not None and state.active_control.source == "local-progress-stall":
+                                self._metrics["controls_followed"] += 1
+                                self._record_control_lifecycle(
+                                    state, state.active_control, stage="next_action", disposition="followed",
+                                    proposed_action_fingerprint=action_fp,
+                                )
+                                state.active_control = None
+                elif worktree_transition is not None and worktree_transition.verified and wt_scope_ok:
                     verified_wt_mutation = True
                     guard_disp = "worktree_mutation_verified"
                     state.progress.mutation_attempts += 1
@@ -1980,16 +2377,42 @@ class NervousSystem:
                         "new_head_sha": worktree_transition.new_head_sha,
                         "verified_path_count": len(worktree_transition.verified_paths),
                     }
-                elif (kind == "test" and test_succeeded(status, kwargs.get("result") if kwargs.get("result") is not None else result, error_message)
-                      and not test_result_masked(str((args or {}).get("command") or ""))):
-                    state.progress.verified_test_passes += 1
-                if (
-                    state.change_required
-                    and state.progress.relevant_mutation_attempts == 0
-                    and state.progress.tool_actions >= _PROGRESS_CHALLENGE_AFTER
-                    and not state.progress_challenge_issued
-                ):
+                elif kind == "test":
+                    if (test_succeeded(status, raw_result_value, error_message)
+                            and not test_result_masked(str((args or {}).get("command") or ""))):
+                        state.progress.verified_test_passes += 1
+                    else:
+                        test_sem = classify_post_call(
+                            tool_name, args, raw_result_value, status=status, error_message=error_message,
+                        )
+                        if test_sem.exit_code not in (None, 0) or status.lower() in {"error", "failed", "failure"}:
+                            verification_disproved = True
+                if verification_disproved:
+                    # A failing run disproves earlier verification: re-establish it.
+                    if state.progress.verified_test_passes:
+                        self._metrics["progress_verification_invalidated"] += 1
+                    state.progress.verified_test_passes = 0
+                    if state.session_id and (state.inherited_from_ledger or state.session_id in self._last_turn_outcome):
+                        ledger_invalidate_sid = state.session_id
+                stall_active = state.active_control is not None and state.active_control.source == "local-progress-stall"
+                transition = self._guard_machine.after_observation(
+                    current_phase=state.guard_phase,  # type: ignore[arg-type]
+                    change_required=state.change_required,
+                    immediate_block=state.immediate_stall_block,
+                    tool_actions=state.progress.tool_actions,
+                    relevant_mutation_attempts=state.progress.relevant_mutation_attempts,
+                    challenge_already_issued=state.progress_challenge_issued,
+                    stall_control_active=stall_active,
+                )
+                state.guard_phase = transition.next_phase
+                if transition.issue_soft_challenge and transition.activate_stall_control:
                     self._activate_progress_stall_replan(state, event_id)
+                    guard_disp = "progress_stall_activated"
+                elif transition.issue_soft_challenge:
+                    self._issue_progress_challenge_locked(state, event_id)
+                    guard_disp = "progress_challenge_activated"
+                elif transition.activate_stall_control:
+                    self._activate_progress_stall_control_locked(state, event_id)
                     guard_disp = "progress_stall_activated"
                 if (
                     not is_failure
@@ -2051,6 +2474,12 @@ class NervousSystem:
                 )
         if verified_wt_log_payload is not None:
             self._log("worktree_progress_verified", verified_wt_log_payload)
+        if ledger_invalidate_sid:
+            try:
+                self._ledger.invalidate(ledger_invalidate_sid)
+            except Exception:
+                with self._lock:
+                    self._metrics["ledger_errors"] += 1
         if is_failure and state is not None:
             if (policy_memory_reason and repeat_count == 1
                     and self._policy_memory is not None and not active_blocking):
@@ -2131,14 +2560,18 @@ class NervousSystem:
             return None
         raw_args = kwargs.get("args")
         args = raw_args if isinstance(raw_args, dict) else {}
-        state = self._resolve_turn(turn_id=str(kwargs.get("turn_id") or ""), session_id=str(kwargs.get("session_id") or ""))
+        pre_turn_id = str(kwargs.get("turn_id") or "")
+        pre_session_id = self._maybe_rebind_from_provenance(
+            kwargs.get("turn_provenance"), session_id=str(kwargs.get("session_id") or ""), turn_id=pre_turn_id,
+        )
+        state = self._resolve_turn(turn_id=pre_turn_id, session_id=pre_session_id)
         if state is None:
             return None
         proposed_fp = tool_action_fingerprint(tool_name, args)
         raw_call_id = kwargs.get("tool_call_id") or ""
         snap_key = str(raw_call_id) if isinstance(raw_call_id, str) and raw_call_id else f"fp:{proposed_fp}"
         if self._config.mode == "shadow":
-            if tool_kind(tool_name, args) != "mutation":
+            if _guard_kind(tool_name, args) != "mutation":
                 with self._lock:
                     turn_finished = state.finished
                     auth_wts = state.authorized_worktrees
@@ -2205,7 +2638,20 @@ class NervousSystem:
                 ),
             }
         worktree_snapshot: WorktreeSnapshot | None = None
-        if tool_kind(tool_name, args) != "mutation":
+        if _is_execute_code(tool_name):
+            # Stage 1: snapshot candidate digests so Stage 2 can prove a real write.
+            pre_exec = classify_pre_call(tool_name, args)
+            with self._lock:
+                req_for_digest = state.requested_paths
+            candidates = tuple(dict.fromkeys([*pre_exec.mutated_paths, *req_for_digest]))
+            call_key = str(raw_call_id) if isinstance(raw_call_id, str) and raw_call_id else ""
+            if call_key and candidates:
+                digests = file_digests(candidates)
+                with self._lock:
+                    if len(state.pending_digests) >= 64:
+                        state.pending_digests.pop(next(iter(state.pending_digests)))
+                    state.pending_digests[call_key] = digests
+        if _guard_kind(tool_name, args) != "mutation":
             with self._lock:
                 turn_finished = state.finished
                 auth_wts = state.authorized_worktrees
@@ -2219,11 +2665,13 @@ class NervousSystem:
                 )
         with self._lock:
             progress = state.active_control
+            scope_for_pre = state.target_scope
+            req_for_pre = state.requested_paths
             eligible = (
                 progress is not None and progress.source == "local-progress-stall"
                 and progress.control in BLOCKING_CONTROLS and not state.finished
-                and state.task_intent_disposition == "trusted" and state.session_id == kwargs.get("session_id")
-                and tool_kind(tool_name, args) != "mutation"
+                and state.task_intent_disposition == "trusted" and state.session_id == pre_session_id
+                and _guard_kind(tool_name, args) != "mutation"
                 and worktree_snapshot is None
             )
         if eligible:
@@ -2279,6 +2727,20 @@ class NervousSystem:
                 except Exception:
                     return {"action": "block", "message": "Nerve prerequisite bookkeeping unavailable; no read dispatched."}
         prereq_snap = self._snapshot_prerequisite_capacity(state)
+        pre_is_mutation = _guard_kind(tool_name, args) == "mutation"
+        pre_relevant_mutation = (
+            self._is_mutation_relevant(tool_name, args, scope_for_pre, req_for_pre)
+            if pre_is_mutation
+            else False
+        )
+        pre_exec_obj = classify_pre_call(tool_name, args) if _is_execute_code(tool_name) else None
+        pre_exec_static_relevant = (
+            bool(pre_exec_obj and pre_exec_obj.is_mutation)
+            and (
+                bool(pre_exec_obj.mutated_paths)
+                and self._scope_resolver.evaluate(pre_exec_obj.mutated_paths, scope_for_pre).relevant
+            )
+        )
         verdict: dict[str, Any] | None = None
         control_log_payload: dict[str, Any] | None = None
         with self._lock:
@@ -2302,8 +2764,18 @@ class NervousSystem:
                 same_action = bool(directive.action_fingerprint and proposed_fp == directive.action_fingerprint)
                 progress_control = directive.source == "local-progress-stall" and directive.control in BLOCKING_CONTROLS
                 environment_control = directive.source == "local-environment-thrash" and directive.control in BLOCKING_CONTROLS
-                mutation = tool_kind(tool_name, args) == "mutation"
-                relevant_mutation = mutation_is_relevant(tool_name, args, state.requested_paths) if mutation else False
+                mutation = pre_is_mutation
+                relevant_mutation = pre_relevant_mutation
+                exec_admit = False
+                if pre_exec_obj is not None:
+                    # Stage 1 admission is advisory: a static write aimed at a target (or a
+                    # bounded dynamic write) may pass the guard, but never clears it.
+                    relevant_mutation = pre_exec_static_relevant
+                    exec_admit = relevant_mutation or (
+                        pre_exec_obj.dynamic_mutation_intent
+                        and dynamic_admission_allowed(state.progress.unverified_dynamic_attempts)
+                    )
+                    mutation = pre_exec_obj.is_mutation or exec_admit
                 if not directive.delivered:
                     directive.delivered = True
                     self._metrics["controls_delivered"] += 1
@@ -2337,34 +2809,9 @@ class NervousSystem:
                         guard_disp, dec, out_tok = "env_thrash_blocked", "block", "blocked"
                     else:
                         guard_disp, dec, out_tok = "allowed", "allow", "allowed"
-                elif progress_control and not relevant_mutation:
-                    if mutation:
-                        self._metrics["progress_irrelevant_mutations"] += 1
-                        self._log("progress_irrelevant_mutation", {
-                            **directive.as_dict(), "tool_name": tool_name,
-                            "proposed_action_fingerprint": proposed_fp,
-                            "requested_paths": list(state.requested_paths),
-                        })
-                        guard_disp, dec, out_tok = "unrelated_mutation_under_stall", "allow", "allowed"
-                    elif (
-                        worktree_snapshot is not None
-                        and state.progress.unverified_worktree_attempts_under_stall
-                        < _MAX_UNVERIFIED_WORKTREE_CANDIDATES_UNDER_STALL
-                    ):
-                        state.progress.unverified_worktree_attempts_under_stall += 1
-                        guard_disp, dec, out_tok = "worktree_mutation_candidate_under_stall", "allow", "allowed"
-                    elif (
-                        tool_kind(tool_name, args) == "test"
-                        and state.progress.mutation_attempts == 0
-                        and state.progress.baseline_test_runs < _MAX_BASELINE_TESTS_UNDER_STALL
-                        and not same_action
-                    ):
-                        state.progress.baseline_test_runs += 1
-                        guard_disp, dec, out_tok = "baseline_test_under_stall", "allow", "allowed"
-                    elif (
+                elif progress_control:
+                    is_wt_prep = (
                         str(tool_name or "").strip().lower().rsplit(":", 1)[-1] == "terminal"
-                        and state.progress.worktree_prep_attempts_under_stall < _MAX_WORKTREE_PREP_UNDER_STALL
-                        and not same_action
                         and not any(
                             r.get("stage") == "pre_tool"
                             and r.get("guard_disposition") == "worktree_prep_under_stall"
@@ -2377,11 +2824,49 @@ class NervousSystem:
                             authorized_worktrees=state.authorized_worktrees,
                             requested_paths=state.requested_paths,
                         )
-                    ):
+                    )
+                    stall_decision = self._guard_machine.evaluate_under_stall(
+                        exec_admit=exec_admit,
+                        relevant_mutation=relevant_mutation,
+                        is_mutation=mutation,
+                        has_worktree_snapshot=(worktree_snapshot is not None),
+                        unverified_worktree_attempts=state.progress.unverified_worktree_attempts_under_stall,
+                        is_test=(_guard_kind(tool_name, args) == "test"),
+                        baseline_test_runs=state.progress.baseline_test_runs,
+                        is_worktree_prep=is_wt_prep,
+                        worktree_prep_attempts=state.progress.worktree_prep_attempts_under_stall,
+                        same_action=same_action,
+                        stall_override_attempts=state.progress.stall_override_attempts,
+                        loop_breaker_threshold=self._config.repeated_failure_local_replan_at,
+                    )
+                    state.guard_phase = stall_decision.next_phase
+                    if stall_decision.clear_stall_control:
+                        self._metrics["controls_followed"] += 1
+                        self._record_control_lifecycle(
+                            state, directive, stage="next_action", disposition="followed",
+                            proposed_action_fingerprint=proposed_fp,
+                        )
+                        state.progress.unverified_worktree_attempts_under_stall = 0
+                        state.active_control = None
+                    if stall_decision.disposition == "unrelated_mutation_under_stall":
+                        self._metrics["progress_irrelevant_mutations"] += 1
+                        self._log("progress_irrelevant_mutation", {
+                            **directive.as_dict(), "tool_name": tool_name,
+                            "proposed_action_fingerprint": proposed_fp,
+                            "requested_paths": list(state.requested_paths),
+                        })
+                    if stall_decision.increment_worktree_candidates:
+                        state.progress.unverified_worktree_attempts_under_stall += 1
+                    if stall_decision.increment_baseline_tests:
+                        state.progress.baseline_test_runs += 1
+                    if stall_decision.increment_worktree_prep:
                         state.progress.worktree_prep_attempts_under_stall += 1
-                        guard_disp, dec, out_tok = "worktree_prep_under_stall", "allow", "allowed"
-                    else:
+                    if stall_decision.action == "block":
                         directive.attempted_overrides += 1
+                        if stall_decision.increment_stall_overrides:
+                            state.progress.stall_override_attempts += 1
+                        if stall_decision.escalate_loop_breaker:
+                            self._metrics["local_loop_breakers"] += 1
                         self._metrics["control_override_attempts"] += 1
                         self._metrics["controls_enforced"] += 1
                         self._metrics["progress_stall_prevented_calls"] += 1
@@ -2389,17 +2874,12 @@ class NervousSystem:
                             state, directive, stage="next_action", disposition="enforced",
                             proposed_action_fingerprint=proposed_fp, attempted_override=True,
                         )
-                        verdict = {
-                            "action": "block",
-                            "message": (
-                                "Nerve progress guard requires task-relevant implementation now. "
-                                "Read/search/test-only actions are paused; mutation tools remain available. "
-                                "A scratch or unrelated file will not clear the guard."
-                            ),
-                        }
+                        verdict = {"action": "block", "message": stall_decision.message}
                         if raw_call_id:
                             state.progress.progress_blocked_calls.append(raw_call_id)
-                        guard_disp, dec, out_tok = "progress_stall_blocked", "block", "blocked"
+                        guard_disp, dec, out_tok = stall_decision.disposition, "block", "blocked"
+                    else:
+                        guard_disp, dec, out_tok = stall_decision.disposition, "allow", "allowed"
                 elif directive.control in BLOCKING_CONTROLS and same_action:
                     directive.attempted_overrides += 1
                     self._metrics["control_override_attempts"] += 1
@@ -3080,15 +3560,89 @@ class NervousSystem:
         }
         return str(result) + "\n\n<JEV_NERVOUS_SYSTEM>\n" + json.dumps(payload, sort_keys=True) + "\n</JEV_NERVOUS_SYSTEM>"
 
+    def defer_completion_to_work_supervision(
+        self,
+        *,
+        turn_id: str = "",
+        session_id: str = "",
+        task_id: str = "",
+        turn_provenance: Any = None,
+    ) -> bool:
+        """Record explicit completion-gate deferral when work_supervision holds authority."""
+        if not self._config.enabled:
+            return False
+        eff_session_id = self._maybe_rebind_from_provenance(
+            turn_provenance,
+            session_id=str(session_id or ""),
+            turn_id=str(turn_id or ""),
+        )
+        state = self._resolve_turn(turn_id=str(turn_id or ""), session_id=eff_session_id)
+        defer_receipt: dict[str, Any] | None = None
+        if state is None:
+            with self._lock:
+                self._metrics["completion_deferred_to_work_supervision"] += 1
+            self._log(
+                "completion_deferred_to_work_supervision",
+                {
+                    "turn_id": str(turn_id or ""),
+                    "session_id": eff_session_id,
+                    "task_id": str(task_id or ""),
+                },
+            )
+            return True
+        prereq_snap = self._snapshot_prerequisite_capacity(state)
+        with self._lock:
+            self._metrics["completion_deferred_to_work_supervision"] += 1
+            defer_receipt = self._try_build_receipt_locked(
+                state,
+                stage="completion_gate",
+                tool_call_id="completion-gate",
+                guard_disposition="deferred_to_work_supervision",
+                decision="allow",
+                outcome="deferred_to_work_supervision",
+                prereq_snap=prereq_snap,
+            )
+            resolved_tid = state.turn_id
+            resolved_sid = state.session_id
+        self._log(
+            "completion_deferred_to_work_supervision",
+            {
+                "turn_id": resolved_tid,
+                "session_id": resolved_sid,
+                "task_id": str(task_id or ""),
+            },
+        )
+        self._log_receipt(defer_receipt)
+        return True
+
     def completion_gate(self, **kwargs: Any) -> dict[str, str] | None:
         if not self._config.enabled:
             return None
-        state = self._resolve_turn(turn_id=str(kwargs.get("turn_id") or ""), session_id=str(kwargs.get("session_id") or ""))
-        if state is None or state.admission not in {"ON", "WATCH"}:
+        comp_turn_id = str(kwargs.get("turn_id") or "")
+        comp_tp = kwargs.get("turn_provenance")
+        comp_session_id = self._maybe_rebind_from_provenance(
+            comp_tp, session_id=str(kwargs.get("session_id") or ""), turn_id=comp_turn_id,
+        )
+        state = self._resolve_turn(turn_id=comp_turn_id, session_id=comp_session_id)
+        if state is None or state.admission == "OFF":
             return None
+        if comp_tp is not None:
+            comp_policy = self._provenance_adapter.normalize(
+                user_message="",
+                turn_provenance=comp_tp,
+                session_id=comp_session_id or state.session_id,
+                turn_id=state.turn_id,
+            )
+            with self._lock:
+                if comp_policy.trusted and comp_policy.turn_id == state.turn_id:
+                    state.turn_provenance_trust = comp_policy.trust
+                    state.release_receipt_verified = comp_policy.release_receipt_verified
+                else:
+                    state.release_receipt_verified = False
         if "no_edit_assignment_id" in kwargs and (
             not self._config.enabled or state.finished or not state.change_required or
-            state.task_intent_disposition != "trusted" or not state.assignment_id or
+            (state.task_intent_disposition != "trusted" and state.turn_provenance_trust != "trusted_host") or
+            not state.assignment_id or
             state.assignment_id != kwargs["no_edit_assignment_id"]
         ):
             return None
@@ -3098,52 +3652,92 @@ class NervousSystem:
             verified_wt_paths = sorted(state.progress.verified_worktree_paths)
             req_paths = state.requested_paths
             req_outputs = state.required_outputs
+            scope_for_comp = state.target_scope
+            receipt_verified = state.turn_provenance_trust == "trusted_host" and state.release_receipt_verified
         effective_changed_paths = list(dict.fromkeys([*changed_paths, *verified_wt_paths]))
         effective_present = changed_paths_present or bool(verified_wt_paths)
         trusted_output = state.task_intent_disposition == "trusted" and state.change_required
         coding_change = trusted_output or (state.change_required and (bool(kwargs.get("coding")) or effective_present))
-        relevant_persisted = (
-            changed_paths_relevant(effective_changed_paths, req_paths) if effective_present else None
-        )
+        if effective_present:
+            if scope_for_comp.authorized_roots and effective_changed_paths:
+                relevant_persisted = self._scope_resolver.evaluate(effective_changed_paths, scope_for_comp).relevant
+            else:
+                relevant_persisted = changed_paths_relevant(effective_changed_paths, req_paths)
+        else:
+            relevant_persisted = None
         persisted_output_matches = {
             target: changed_paths_relevant(effective_changed_paths, (target,))
             for target in req_outputs
         }
         prereq_snap = self._snapshot_prerequisite_capacity(state)
+        cap_suppressed = False
         with self._lock:
-            no_relevant_attempt = coding_change and state.progress.relevant_mutation_attempts == 0
-            no_relevant_persisted = coding_change and relevant_persisted is False
-            if trusted_output:
-                no_relevant_persisted = not state.progress.successful_relevant_mutations or relevant_persisted is not True
-                if state.required_outputs:
-                    no_relevant_persisted = not all(
-                        target in state.progress.produced_outputs and persisted_output_matches.get(target, False)
-                        for target in state.required_outputs
-                    )
-            missing_verification = (
-                coding_change and state.verification_required and state.progress.verified_test_passes == 0
-            )
+            if receipt_verified:
+                no_relevant_attempt = False
+                no_relevant_persisted = False
+                missing_verification = False
+            else:
+                no_relevant_attempt = coding_change and state.progress.relevant_mutation_attempts == 0
+                no_relevant_persisted = coding_change and relevant_persisted is False
+                if trusted_output:
+                    no_relevant_persisted = not state.progress.successful_relevant_mutations or relevant_persisted is not True
+                    if state.required_outputs:
+                        no_relevant_persisted = not all(
+                            target in state.progress.produced_outputs and persisted_output_matches.get(target, False)
+                            for target in state.required_outputs
+                        )
+                missing_verification = (
+                    coding_change and state.verification_required and state.progress.verified_test_passes == 0
+                )
             if no_relevant_attempt or no_relevant_persisted or missing_verification:
-                self._metrics["progress_false_completion_prevented"] += 1
-                outcome_tok = (
-                    "no_relevant_mutation"
-                    if no_relevant_attempt
-                    else ("no_relevant_persisted" if no_relevant_persisted else "missing_verification")
-                )
                 shadow_mode = self._config.mode == "shadow"
-                if shadow_mode:
-                    self._metrics["progress_completion_block_shadowed"] += 1
-                comp_receipt = self._try_build_receipt_locked(
-                    state,
-                    stage="completion_gate",
-                    tool_call_id="completion-gate",
-                    guard_disposition="completion_shadow_blocked" if shadow_mode else "completion_blocked",
-                    decision="observe" if shadow_mode else "continue",
-                    outcome=outcome_tok,
-                    prereq_snap=prereq_snap,
-                    outputs_satisfied_override=not (no_relevant_attempt or no_relevant_persisted),
-                )
+                if (
+                    not shadow_mode
+                    and state.task_intent_disposition != "trusted"
+                    and state.progress.completion_nudges >= MAX_UNSUPERVISED_COMPLETION_NUDGES
+                ):
+                    cap_suppressed = True
+                    self._metrics["progress_completion_nudge_cap_reached"] += 1
+                    comp_receipt = self._try_build_receipt_locked(
+                        state,
+                        stage="completion_gate",
+                        tool_call_id="completion-gate",
+                        guard_disposition="completion_nudge_cap_reached",
+                        decision="allow",
+                        outcome="allowed",
+                        prereq_snap=prereq_snap,
+                        outputs_satisfied_override=not (no_relevant_attempt or no_relevant_persisted),
+                    )
+                else:
+                    if not shadow_mode and state.task_intent_disposition != "trusted":
+                        state.progress.completion_nudges += 1
+                    self._metrics["progress_false_completion_prevented"] += 1
+                    outcome_tok = (
+                        "no_relevant_mutation"
+                        if no_relevant_attempt
+                        else ("no_relevant_persisted" if no_relevant_persisted else "missing_verification")
+                    )
+                    if shadow_mode:
+                        self._metrics["progress_completion_block_shadowed"] += 1
+                    comp_receipt = self._try_build_receipt_locked(
+                        state,
+                        stage="completion_gate",
+                        tool_call_id="completion-gate",
+                        guard_disposition="completion_shadow_blocked" if shadow_mode else "completion_blocked",
+                        decision="observe" if shadow_mode else "continue",
+                        outcome=outcome_tok,
+                        prereq_snap=prereq_snap,
+                        outputs_satisfied_override=not (no_relevant_attempt or no_relevant_persisted),
+                    )
         if no_relevant_attempt or no_relevant_persisted or missing_verification:
+            if cap_suppressed:
+                self._log("progress_completion_nudge_cap_reached", {
+                    "turn_id": state.turn_id,
+                    "session_id": state.session_id,
+                    "completion_nudges": state.progress.completion_nudges,
+                })
+                self._log_receipt(comp_receipt)
+                return None
             if no_relevant_attempt:
                 reason = "no task-relevant mutation was attempted"
             elif no_relevant_persisted:
@@ -3214,9 +3808,13 @@ class NervousSystem:
         return challenge_reply
 
     def finish_turn(self, *, turn_id: str = "", session_id: str = "", assistant_response: str = "") -> None:
+        self._finish_turn(turn_id=turn_id, session_id=session_id, assistant_response=assistant_response, outcome="COMPLETED")
+
+    def _finish_turn(self, *, turn_id: str, session_id: str, assistant_response: str, outcome: str) -> None:
         state = self._resolve_turn(turn_id=turn_id, session_id=session_id)
         if state is None:
             return
+        seal: dict[str, Any] | None = None
         with self._lock:
             if state.finished:
                 return
@@ -3225,11 +3823,13 @@ class NervousSystem:
                 self._record_control_lifecycle(state, state.active_control, stage="expired", disposition="turn-ended")
                 state.active_control = None
             state.pending_worktree_snapshots.clear()
+            state.pending_digests.clear()
             state.finished = True
             completion = {
                 "turn_id": state.turn_id,
                 "session_id": state.session_id,
                 "admission": state.admission,
+                "outcome": outcome,
                 "events_seen": state.events_seen,
                 "events_forwarded": state.events_forwarded,
                 "events_suppressed": state.events_suppressed,
@@ -3241,15 +3841,33 @@ class NervousSystem:
             }
             self._metrics["turns_finished"] += 1
             self._metrics["turns_evicted"] += 1
+            self._metrics[f"turn_outcome_{outcome.lower()}"] += 1
+            if state.session_id:
+                self._last_turn_outcome[state.session_id] = outcome
+                if state.task_intent_disposition != "trusted":
+                    seal = {
+                        "session_id": state.session_id,
+                        "turn_id": state.turn_id,
+                        "goal_hash": state.goal_hash,
+                        "requested_paths": state.requested_paths,
+                        "relevant_mutation_attempts": state.progress.relevant_mutation_attempts,
+                        "verified_test_passes": state.progress.verified_test_passes,
+                        "outcome": outcome,
+                    }
             self._turns.pop(state.turn_id, None)
             if state.session_id and self._session_turn.get(state.session_id) == state.turn_id:
                 self._session_turn.pop(state.session_id, None)
+        if seal is not None:
+            self._seal_turn_progress(seal)
         self._log("turn_complete", completion)
 
     def status(self, *, turn_id: str = "", session_id: str = "") -> dict[str, Any]:
         state = self._resolve_turn(turn_id=turn_id, session_id=session_id)
         if state is None:
-            return {"active": False}
+            with self._lock:
+                outcome = self._last_turn_outcome.get(str(session_id or ""), "")
+            # Keep the historical `{"active": False}` shape when nothing is known.
+            return {"active": False, "last_turn_outcome": outcome} if outcome else {"active": False}
         with self._lock:
             return {
                 "active": not state.finished,
@@ -3265,6 +3883,13 @@ class NervousSystem:
                 "watch_promotions": state.watch_promotions,
                 "change_required": state.change_required,
                 "task_intent_disposition": state.task_intent_disposition,
+                "turn_provenance_trust": state.turn_provenance_trust,
+                "turn_provenance_disposition": state.turn_provenance_disposition,
+                "turn_posture": state.turn_posture,
+                "execution_posture": state.execution_posture,
+                "release_receipt_verified": state.release_receipt_verified,
+                "target_scope_mode": state.target_scope.mode,
+                "guard_phase": state.guard_phase,
                 "verification_required": state.verification_required,
                 "requested_paths": list(state.requested_paths),
                 "tool_actions": state.progress.tool_actions,
@@ -3272,6 +3897,11 @@ class NervousSystem:
                 "relevant_mutation_attempts": state.progress.relevant_mutation_attempts,
                 "verified_test_passes": state.progress.verified_test_passes,
                 "progress_challenge_issued": state.progress_challenge_issued,
+                "stall_override_attempts": state.progress.stall_override_attempts,
+                "completion_nudges": state.progress.completion_nudges,
+                "unverified_dynamic_attempts": state.progress.unverified_dynamic_attempts,
+                "inherited_from_ledger": state.inherited_from_ledger,
+                "last_turn_outcome": self._last_turn_outcome.get(state.session_id, ""),
                 "pending_challenges": len(state.pending_challenges),
                 "pending_batch_events": len(state.pending_batch),
                 "failure_episodes": len(state.failure_episodes),
@@ -3479,7 +4109,11 @@ def drain(timeout: float = 5.0) -> bool:
     return _default.drain(timeout=timeout)
 
 
-def pre_llm_call(**kwargs: Any) -> str | None:
+def pre_llm_call(
+    *,
+    turn_provenance: Any = None,
+    **kwargs: Any,
+) -> str | None:
     if not _default._config.enabled:
         return None
     _default.start_turn(
@@ -3488,6 +4122,7 @@ def pre_llm_call(**kwargs: Any) -> str | None:
         turn_id=str(kwargs.get("turn_id") or ""),
         parent_session_id=str(kwargs.get("parent_session_id") or ""),
         task_intent=kwargs.get("task_intent"),
+        turn_provenance=turn_provenance,
     )
     if _default._config.emit_prompt_hint:
         return (
@@ -3498,7 +4133,19 @@ def pre_llm_call(**kwargs: Any) -> str | None:
     return None
 
 
-def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
+def pre_tool_call(
+    tool_name: str = "",
+    args: dict[str, Any] | None = None,
+    *,
+    turn_provenance: Any = None,
+    **kwargs: Any,
+) -> dict[str, Any] | None:
+    if tool_name:
+        kwargs["tool_name"] = tool_name
+    if args is not None:
+        kwargs["args"] = args
+    if turn_provenance is not None:
+        kwargs["turn_provenance"] = turn_provenance
     return _default.before_tool_call(**kwargs)
 
 
@@ -3506,14 +4153,22 @@ def bind_pre_tool_call(ctx):
     """Capture the optional host capability from plugin registration, not hook arguments."""
     reserve = getattr(ctx, "reserve_prerequisite_read", None)
 
-    def bound(**kwargs):
+    def bound(*args: Any, turn_provenance: Any = None, **kwargs: Any):
         kwargs["reserve_prerequisite_read"] = reserve
-        return pre_tool_call(**kwargs)
+        if turn_provenance is not None:
+            kwargs["turn_provenance"] = turn_provenance
+        return pre_tool_call(*args, **kwargs)
 
     return bound
 
 
-def post_tool_call(**kwargs: Any) -> None:
+def post_tool_call(
+    *,
+    turn_provenance: Any = None,
+    **kwargs: Any,
+) -> None:
+    if turn_provenance is not None:
+        kwargs["turn_provenance"] = turn_provenance
     _default.observe_tool_call(**kwargs)
 
 
@@ -3525,11 +4180,60 @@ def transform_tool_result(**kwargs: Any) -> str | None:
     )
 
 
-def pre_verify_no_edits(*, assignment_id: str, session_id: str, **kwargs: Any) -> dict[str, str] | None:
-    return _default.completion_gate(session_id=session_id, no_edit_assignment_id=assignment_id, changed_paths=[])
+def defer_completion_to_work_supervision(
+    *,
+    turn_id: str = "",
+    session_id: str = "",
+    task_id: str = "",
+    turn_provenance: Any = None,
+) -> bool:
+    return _default.defer_completion_to_work_supervision(
+        turn_id=turn_id,
+        session_id=session_id,
+        task_id=task_id,
+        turn_provenance=turn_provenance,
+    )
 
 
-def pre_verify(**kwargs: Any) -> dict[str, str] | None:
+def pre_verify_no_edits(
+    *,
+    assignment_id: str = "",
+    session_id: str = "",
+    turn_id: str = "",
+    task_id: str = "",
+    turn_provenance: Any = None,
+    **kwargs: Any,
+) -> dict[str, str] | None:
+    return _default.completion_gate(
+        session_id=session_id,
+        turn_id=turn_id,
+        task_id=task_id,
+        turn_provenance=turn_provenance,
+        no_edit_assignment_id=assignment_id,
+        changed_paths=[],
+    )
+
+
+def rebind_session(old_id: str, new_id: str) -> bool:
+    return _default.rebind_session(old_id, new_id)
+
+
+def pre_verify(
+    *,
+    session_id: str = "",
+    turn_id: str = "",
+    task_id: str = "",
+    turn_provenance: Any = None,
+    **kwargs: Any,
+) -> dict[str, str] | None:
+    if session_id:
+        kwargs["session_id"] = session_id
+    if turn_id:
+        kwargs["turn_id"] = turn_id
+    if task_id:
+        kwargs["task_id"] = task_id
+    if turn_provenance is not None:
+        kwargs["turn_provenance"] = turn_provenance
     return _default.completion_gate(**kwargs)
 
 

@@ -226,24 +226,24 @@ def _register_legacy(ctx, policy):
         laya_base_url=ctx.get_config("reflex_laya_base_url", os.getenv("HERMES_REFLEX_LAYA_BASE_URL", "http://127.0.0.1:8765")),
         laya_model=ctx.get_config("reflex_laya_model", os.getenv("HERMES_REFLEX_LAYA_MODEL", "convaiinnovations/laya-typed-decisions")),
         laya_timeout_seconds=ctx.get_config("reflex_laya_timeout_seconds", os.getenv("HERMES_REFLEX_LAYA_TIMEOUT", 5.0)),
-        laya_token=ctx.get_config("reflex_laya_token", os.getenv("HERMES_REFLEX_LAYA_TOKEN", "")),
+        laya_token=ctx.get_config("reflex_laya_token", ""),
         openjev_base_url=ctx.get_config("reflex_openjev_base_url", os.getenv("HERMES_REFLEX_OPENJEV_BASE_URL", "http://127.0.0.1:3000")),
         openjev_model=ctx.get_config("reflex_openjev_model", os.getenv("HERMES_REFLEX_OPENJEV_MODEL", "openjev")),
         openjev_timeout_seconds=ctx.get_config("reflex_openjev_timeout_seconds", os.getenv("HERMES_REFLEX_OPENJEV_TIMEOUT", 10.0)),
-        openjev_token=ctx.get_config("reflex_openjev_token", os.getenv("HERMES_REFLEX_OPENJEV_TOKEN", "")),
+        openjev_token=ctx.get_config("reflex_openjev_token", ""),
         openjev_expected_identity=ctx.get_config("reflex_openjev_expected_identity", os.getenv("HERMES_REFLEX_OPENJEV_EXPECTED_IDENTITY", "")),
         systemone_base_url=ctx.get_config("reflex_systemone_base_url", os.getenv("HERMES_REFLEX_SYSTEMONE_BASE_URL", "http://127.0.0.1:8080")),
         systemone_path=ctx.get_config("reflex_systemone_path", os.getenv("HERMES_REFLEX_SYSTEMONE_PATH", "/v1/systemone")),
         systemone_model=ctx.get_config("reflex_systemone_model", os.getenv("HERMES_REFLEX_SYSTEMONE_MODEL", "")),
         systemone_timeout_seconds=ctx.get_config("reflex_systemone_timeout_seconds", os.getenv("HERMES_REFLEX_SYSTEMONE_TIMEOUT", 5.0)),
-        systemone_token=ctx.get_config("reflex_systemone_token", os.getenv("HERMES_REFLEX_SYSTEMONE_TOKEN", "")),
+        systemone_token=ctx.get_config("reflex_systemone_token", ""),
         systemone_provider=ctx.get_config("reflex_systemone_provider", os.getenv("HERMES_REFLEX_SYSTEMONE_PROVIDER", "SystemOne")),
         systemone_expected_identity=ctx.get_config("reflex_systemone_expected_identity", os.getenv("HERMES_REFLEX_SYSTEMONE_EXPECTED_IDENTITY", "")),
         d1_base_url=ctx.get_config("reflex_d1_base_url", os.getenv("HERMES_REFLEX_D1_BASE_URL", "http://127.0.0.1:8080")),
         d1_path=ctx.get_config("reflex_d1_path", os.getenv("HERMES_REFLEX_D1_PATH", "/v1/systemone")),
         d1_model=ctx.get_config("reflex_d1_model", os.getenv("HERMES_REFLEX_D1_MODEL", "LiquidAI/d1-3B")),
         d1_timeout_seconds=ctx.get_config("reflex_d1_timeout_seconds", os.getenv("HERMES_REFLEX_D1_TIMEOUT", 5.0)),
-        d1_token=ctx.get_config("reflex_d1_token", os.getenv("HERMES_REFLEX_D1_TOKEN", "")),
+        d1_token=ctx.get_config("reflex_d1_token", ""),
         d1_expected_identity=ctx.get_config("reflex_d1_expected_identity", os.getenv("HERMES_REFLEX_D1_EXPECTED_IDENTITY", "")),
         shadow_backend=ctx.get_config("reflex_shadow_backend", "laya"),
         shadow_async=ctx.get_config("reflex_shadow_async", True),
@@ -449,10 +449,12 @@ def _register_legacy(ctx, policy):
         ctx.register_hook("post_approval_response", gate.post_approval_response)
     ctx.register_hook("pre_llm_call", load_scope.guard(_pre_llm))
     ctx.register_hook("transform_tool_result", load_scope.guard(_transform_tool_result))
-    if headless_worker:
-        ctx.register_hook("pre_verify", work_hooks.pre_verify)
-    else:
-        _register_nervous_verify(ctx)
+    _register_verify_hooks(
+        ctx,
+        load_scope,
+        work_enabled=True,
+        nervous_enabled=not headless_worker,
+    )
     ctx.register_hook("post_api_request", work_hooks.post_api_request)
     ctx.register_hook("api_request_error", work_hooks.api_request_error)
     ctx.register_hook("post_llm_call", load_scope.guard(_post_llm))
@@ -528,24 +530,24 @@ def _register_profile(ctx):
             laya_base_url=get("reflex_laya_base_url",os.getenv("HERMES_REFLEX_LAYA_BASE_URL","http://127.0.0.1:8765")),
             laya_model=get("reflex_laya_model",os.getenv("HERMES_REFLEX_LAYA_MODEL","convaiinnovations/laya-typed-decisions")),
             laya_timeout_seconds=get("reflex_laya_timeout_seconds",os.getenv("HERMES_REFLEX_LAYA_TIMEOUT",5.0)),
-            laya_token=get("reflex_laya_token",os.getenv("HERMES_REFLEX_LAYA_TOKEN","")),
+            laya_token=get("reflex_laya_token",""),
             openjev_base_url=get("reflex_openjev_base_url",os.getenv("HERMES_REFLEX_OPENJEV_BASE_URL","http://127.0.0.1:3000")),
             openjev_model=get("reflex_openjev_model",os.getenv("HERMES_REFLEX_OPENJEV_MODEL","openjev")),
             openjev_timeout_seconds=get("reflex_openjev_timeout_seconds",os.getenv("HERMES_REFLEX_OPENJEV_TIMEOUT",10.0)),
-            openjev_token=get("reflex_openjev_token",os.getenv("HERMES_REFLEX_OPENJEV_TOKEN","")),
+            openjev_token=get("reflex_openjev_token",""),
             openjev_expected_identity=get("reflex_openjev_expected_identity",os.getenv("HERMES_REFLEX_OPENJEV_EXPECTED_IDENTITY","")),
             systemone_base_url=get("reflex_systemone_base_url",os.getenv("HERMES_REFLEX_SYSTEMONE_BASE_URL","http://127.0.0.1:8080")),
             systemone_path=get("reflex_systemone_path",os.getenv("HERMES_REFLEX_SYSTEMONE_PATH","/v1/systemone")),
             systemone_model=get("reflex_systemone_model",os.getenv("HERMES_REFLEX_SYSTEMONE_MODEL","")),
             systemone_timeout_seconds=get("reflex_systemone_timeout_seconds",os.getenv("HERMES_REFLEX_SYSTEMONE_TIMEOUT",5.0)),
-            systemone_token=get("reflex_systemone_token",os.getenv("HERMES_REFLEX_SYSTEMONE_TOKEN","")),
+            systemone_token=get("reflex_systemone_token",""),
             systemone_provider=get("reflex_systemone_provider",os.getenv("HERMES_REFLEX_SYSTEMONE_PROVIDER","SystemOne")),
             systemone_expected_identity=get("reflex_systemone_expected_identity",os.getenv("HERMES_REFLEX_SYSTEMONE_EXPECTED_IDENTITY","")),
             d1_base_url=get("reflex_d1_base_url",os.getenv("HERMES_REFLEX_D1_BASE_URL","http://127.0.0.1:8080")),
             d1_path=get("reflex_d1_path",os.getenv("HERMES_REFLEX_D1_PATH","/v1/systemone")),
             d1_model=get("reflex_d1_model",os.getenv("HERMES_REFLEX_D1_MODEL","LiquidAI/d1-3B")),
             d1_timeout_seconds=get("reflex_d1_timeout_seconds",os.getenv("HERMES_REFLEX_D1_TIMEOUT",5.0)),
-            d1_token=get("reflex_d1_token",os.getenv("HERMES_REFLEX_D1_TOKEN","")),
+            d1_token=get("reflex_d1_token",""),
             d1_expected_identity=get("reflex_d1_expected_identity",os.getenv("HERMES_REFLEX_D1_EXPECTED_IDENTITY","")),
             shadow_backend=get("reflex_shadow_backend","laya"),
             shadow_async=get("reflex_shadow_async",True),
@@ -817,12 +819,12 @@ def _register_profile(ctx):
         register_context_consumers(ctx, _selective_settings, is_active=load_scope.is_active)
     if policy.enabled("work_supervision") or (not headless_worker and policy.enabled("nervous")):
         ctx.register_hook("transform_tool_result", load_scope.guard(_transform_tool_result))
-    if headless_worker and policy.enabled("work_supervision"):
-        ctx.register_hook("pre_verify", work_hooks.pre_verify)
-    elif not headless_worker and policy.enabled("nervous"):
-        _register_nervous_verify(ctx)
-    elif policy.enabled("work_supervision"):
-        ctx.register_hook("pre_verify", work_hooks.pre_verify)
+    _register_verify_hooks(
+        ctx,
+        load_scope,
+        work_enabled=policy.enabled("work_supervision"),
+        nervous_enabled=(not headless_worker and policy.enabled("nervous")),
+    )
     if policy.enabled("work_supervision"):
         ctx.register_hook("post_api_request", work_hooks.post_api_request)
         ctx.register_hook("api_request_error", work_hooks.api_request_error)
@@ -911,11 +913,90 @@ def _record_runtime_activation(policy):
         logger.warning("Nerve effective-runtime snapshot could not be persisted")
 
 
-def _register_nervous_verify(ctx):
-    ctx.register_hook("pre_verify", nervous.pre_verify)
+def _register_verify_hooks(ctx, load_scope, *, work_enabled: bool, nervous_enabled: bool):
+    if not work_enabled and not nervous_enabled:
+        return
+
+    def _pre_verify(
+        *,
+        task_id: str = "",
+        turn_id: str = "",
+        session_id: str = "",
+        turn_provenance=None,
+        **kwargs,
+    ):
+        if work_enabled and work_hooks.holds_completion_authority(
+            task_id=task_id,
+            session_id=session_id,
+            turn_provenance=turn_provenance,
+        ):
+            if nervous_enabled:
+                nervous.defer_completion_to_work_supervision(
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    task_id=task_id,
+                    turn_provenance=turn_provenance,
+                )
+            return work_hooks.pre_verify(
+                task_id=task_id,
+                session_id=session_id,
+                turn_id=turn_id,
+                turn_provenance=turn_provenance,
+                **kwargs,
+            )
+        if nervous_enabled:
+            return nervous.pre_verify(
+                task_id=task_id,
+                turn_id=turn_id,
+                session_id=session_id,
+                turn_provenance=turn_provenance,
+                **kwargs,
+            )
+        return None
+
+    def _pre_verify_no_edits(
+        *,
+        assignment_id: str = "",
+        task_id: str = "",
+        turn_id: str = "",
+        session_id: str = "",
+        turn_provenance=None,
+        **kwargs,
+    ):
+        if work_enabled and work_hooks.holds_completion_authority(
+            task_id=task_id,
+            session_id=session_id,
+            turn_provenance=turn_provenance,
+        ):
+            if nervous_enabled:
+                nervous.defer_completion_to_work_supervision(
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    task_id=task_id,
+                    turn_provenance=turn_provenance,
+                )
+            return work_hooks.pre_verify(
+                task_id=task_id,
+                session_id=session_id,
+                turn_id=turn_id,
+                turn_provenance=turn_provenance,
+                **kwargs,
+            )
+        if nervous_enabled:
+            return nervous.pre_verify_no_edits(
+                assignment_id=assignment_id,
+                task_id=task_id,
+                turn_id=turn_id,
+                session_id=session_id,
+                turn_provenance=turn_provenance,
+                **kwargs,
+            )
+        return None
+
+    ctx.register_hook("pre_verify", load_scope.guard(_pre_verify))
     subscribe = getattr(ctx, "register_pre_verify_no_edits", None)
     if callable(subscribe):
-        subscribe(nervous.pre_verify_no_edits)
+        subscribe(load_scope.guard(_pre_verify_no_edits))
 
 
 def register(ctx):

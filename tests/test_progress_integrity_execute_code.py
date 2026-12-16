@@ -1,0 +1,341 @@
+"""Red-loop suite for dual-stage ``execute_code`` classification (Slice 2 / Module B).
+
+Stage 1 (``classify_pre_call``) inspects the script statically via ``ast.parse``
+and may *admit* an ``execute_code`` call through the progress guard. It never
+awards progress credit. Stage 2 (``classify_post_call``) awards credit only from
+execution evidence: a ``_hermes_execution_receipt`` or a pre/post SHA-256 digest
+delta on a target file plus the test runner exit status.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from hermes_nerve import progress_integrity as pi
+from hermes_nerve.progress_integrity import (
+    MAX_UNVERIFIED_DYNAMIC_PASSES,
+    SYSTEM_DELIVERY_RE,
+    TERMINAL_RELEASE_PREFIXES,
+    ToolSemantics,
+    classify_post_call,
+    classify_pre_call,
+    file_digests,
+    tool_kind,
+)
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.fixture
+def target(tmp_path: Path) -> Path:
+    path = tmp_path / "target.py"
+    path.write_text("x = 1\n", encoding="utf-8")
+    return path
+
+
+def _pre(target: Path) -> dict[str, str]:
+    return file_digests((str(target),))
+
+
+def test_tool_semantics_is_frozen_value_object_with_spec_fields():
+    sem = ToolSemantics(is_mutation=True, is_test=True, mutated_paths=("a.py",), test_passed=True, exit_code=0)
+    assert sem.primary_kind == "mutation"
+    assert ToolSemantics(is_test=True).primary_kind == "test"
+    assert ToolSemantics(is_read=True).primary_kind == "read"
+    assert ToolSemantics(is_search=True).primary_kind == "search"
+    assert ToolSemantics(is_release_action=True).primary_kind == "mutation"
+    assert ToolSemantics().primary_kind == ""
+    with pytest.raises((AttributeError, TypeError)):
+        sem.is_mutation = False  # type: ignore[misc]
+
+
+def test_stage1_pre_call_ast_admits_without_premature_credit(target: Path):
+    code = f"write_file({str(target)!r}, 'y = 2\\n')"
+    pre = classify_pre_call("execute_code", {"code": code})
+    assert pre.is_mutation is True
+    assert pre.dynamic_mutation_intent is False
+    assert str(target).replace("\\", "/") in pre.mutated_paths
+    # Stage 1 is advisory only: there is no execution evidence, so no credit flags.
+    assert pre.test_passed is False
+    assert pre.exit_code is None
+
+    # Each static write form is recognised.
+    for snippet in (
+        "patch('a.py', 'old', 'new')",
+        "open('a.py', 'w').write('x')",
+        "with open('a.py', mode='w') as fh: fh.write('x')",
+        "Path('a.py').write_text('x')",
+        "from pathlib import Path\np = Path('a.py')\np.write_bytes(b'x')",
+    ):
+        assert classify_pre_call("execute_code", {"code": snippet}).is_mutation is True, snippet
+
+    # A pure read script is not a mutation and not dynamic.
+    read_only = classify_pre_call("execute_code", {"code": "print(open('a.py').read())"})
+    assert read_only.is_mutation is False
+    assert read_only.dynamic_mutation_intent is False
+    assert read_only.is_read is True
+
+    # Unparseable code is never admitted as a mutation.
+    assert classify_pre_call("execute_code", {"code": "def (:"}).is_mutation is False
+
+
+def test_dead_branch_and_caught_exception_get_zero_credit(target: Path):
+    before = _sha(target)
+    pre_digests = _pre(target)
+
+    dead = f"if False:\n    write_file({str(target)!r}, 'y = 2\\n')\n"
+    # Stage 1 may still admit (it is advisory) ...
+    assert classify_pre_call("execute_code", {"code": dead}).is_mutation is True
+    # ... but Stage 2 sees no digest delta, so zero credit.
+    post = classify_post_call(
+        "execute_code", {"code": dead}, result={"exit_code": 0, "output": ""},
+        pre_digests=pre_digests, requested=(str(target),),
+    )
+    assert post.is_mutation is False
+    assert post.mutated_paths == ()
+    assert post.is_test is False
+    assert _sha(target) == before
+
+    raised = (
+        "raise RuntimeError('boom')\n"
+        f"write_file({str(target)!r}, 'y = 2\\n')\n"
+    )
+    post = classify_post_call(
+        "execute_code", {"code": raised},
+        result={"exit_code": 1, "output": "Traceback (most recent call last): RuntimeError: boom"},
+        pre_digests=pre_digests, requested=(str(target),),
+    )
+    assert post.is_mutation is False
+    assert post.test_passed is False
+    assert post.exit_code == 1
+
+
+def test_failed_or_unreached_pytest_gets_zero_test_credit(target: Path):
+    pre_digests = _pre(target)
+    code = (
+        "import subprocess\n"
+        "subprocess.run(['python', '-m', 'pytest', '-q', 'tests/'])\n"
+    )
+    pre = classify_pre_call("execute_code", {"code": code})
+    assert pre.is_test is True
+
+    failed = classify_post_call(
+        "execute_code", {"code": code},
+        result={"exit_code": 1, "output": "1 failed, 2 passed"},
+        pre_digests=pre_digests, requested=(str(target),),
+    )
+    assert failed.is_test is True
+    assert failed.test_passed is False
+    assert failed.exit_code == 1
+
+    # Exception before the runner is reached: exit != 0 and no summary line.
+    unreached = classify_post_call(
+        "execute_code", {"code": "raise SystemExit(2)\n" + code},
+        result={"exit_code": 2, "output": ""},
+        pre_digests=pre_digests, requested=(str(target),),
+    )
+    assert unreached.test_passed is False
+
+    # A zero exit that ran no tests proves nothing either.
+    empty = classify_post_call(
+        "execute_code", {"code": code},
+        result={"exit_code": 0, "output": "no tests ran in 0.01s"},
+        pre_digests=pre_digests, requested=(str(target),),
+    )
+    assert empty.test_passed is False
+
+
+def test_multi_effect_script_credits_both_mutation_and_test(target: Path):
+    pre_digests = _pre(target)
+    code = (
+        f"write_file({str(target)!r}, 'y = 2\\n')\n"
+        "import subprocess\n"
+        "subprocess.run(['python', '-m', 'pytest', '-q'])\n"
+    )
+    # Simulate kernel execution: the target really changes on disk.
+    target.write_text("y = 2\n", encoding="utf-8")
+    post = classify_post_call(
+        "execute_code", {"code": code},
+        result={"exit_code": 0, "output": "3 passed in 0.12s"},
+        pre_digests=pre_digests, requested=(str(target),),
+    )
+    assert post.is_mutation is True
+    assert post.is_test is True
+    assert post.test_passed is True
+    assert post.exit_code == 0
+    assert post.mutated_paths == (str(target).replace("\\", "/"),)
+    assert post.primary_kind == "mutation"
+
+
+def test_stage2_prefers_execution_receipt_when_present(target: Path):
+    pre_digests = _pre(target)
+    code = "run_something()"  # opaque to Stage 1
+    assert classify_pre_call("execute_code", {"code": code}).is_mutation is False
+    receipt = {
+        "_hermes_execution_receipt": {
+            "tool_calls": [
+                {"tool": "write_file", "path": str(target), "ok": True},
+                {"tool": "terminal", "command": "python -m pytest -q", "exit_code": 0,
+                 "output": "2 passed in 0.03s"},
+            ]
+        },
+        "exit_code": 0,
+        "output": "",
+    }
+    # Receipt says the file was written but the disk digest did not change:
+    # digest evidence wins for mutation credit (receipt is corroborating only).
+    post = classify_post_call(
+        "execute_code", {"code": code}, result=json.dumps(receipt),
+        pre_digests=pre_digests, requested=(str(target),),
+    )
+    assert post.is_mutation is False
+    assert post.is_test is True and post.test_passed is True
+
+    target.write_text("changed\n", encoding="utf-8")
+    post = classify_post_call(
+        "execute_code", {"code": code}, result=receipt,
+        pre_digests=pre_digests, requested=(str(target),),
+    )
+    assert post.is_mutation is True
+    assert post.mutated_paths == (str(target).replace("\\", "/"),)
+
+
+def test_dynamic_getattr_write_without_target_hash_delta_blocks_after_two_passes(target: Path):
+    assert MAX_UNVERIFIED_DYNAMIC_PASSES == 2
+    code = (
+        "from pathlib import Path\n"
+        "p = Path(target_name)\n"
+        "getattr(p, 'write_text')('x')\n"
+    )
+    pre = classify_pre_call("execute_code", {"code": code})
+    assert pre.dynamic_mutation_intent is True
+    assert pre.is_mutation is False  # dynamic intent is not a proven static write
+
+    # Admission policy: two unverified dynamic passes are tolerated, the third is not.
+    assert pi.dynamic_admission_allowed(0) is True
+    assert pi.dynamic_admission_allowed(1) is True
+    assert pi.dynamic_admission_allowed(2) is False
+
+    # Stage 2 with no digest delta: zero mutation credit, dynamic intent carried.
+    pre_digests = _pre(target)
+    post = classify_post_call(
+        "execute_code", {"code": code}, result={"exit_code": 0, "output": ""},
+        pre_digests=pre_digests, requested=(str(target),),
+    )
+    assert post.is_mutation is False
+    assert post.dynamic_mutation_intent is True
+
+
+def test_terminal_release_prefixes():
+    assert TERMINAL_RELEASE_PREFIXES == (
+        "git status", "git add", "git commit", "git push", "git tag", "openspec archive",
+    )
+    for cmd in (
+        "git status --porcelain=v2",
+        "git add -A",
+        "git commit -m 'feat: x'",
+        "git push origin HEAD:main",
+        "git tag v1.0.0",
+        "openspec archive my-change --skip-specs",
+        "cd /repo && git commit -m x",
+    ):
+        sem = classify_pre_call("terminal", {"command": cmd})
+        assert sem.is_release_action is True, cmd
+        assert sem.primary_kind == "mutation", cmd
+        assert tool_kind("terminal", {"command": cmd}) == "mutation", cmd
+    not_release = classify_pre_call("terminal", {"command": "git log --oneline -3"})
+    assert not_release.is_release_action is False
+    assert tool_kind("terminal", {"command": "git log --oneline -3"}) == ""
+
+
+def test_system_delivery_re():
+    assert SYSTEM_DELIVERY_RE.search("[Continuing toward your standing goal] do the thing")
+    assert SYSTEM_DELIVERY_RE.search("[Continuing toward this kanban task] card-123")
+    assert SYSTEM_DELIVERY_RE.search("[System] heartbeat")
+    assert not SYSTEM_DELIVERY_RE.search("Continuing toward your standing goal without a bracket")
+    assert not SYSTEM_DELIVERY_RE.search("[Continuing toward your standing goals] plural is not the marker")
+    assert pi.change_required("[Continuing toward your standing goal] fix app/calc.py") is False
+    assert pi.requested_paths("[Continuing toward this kanban task] fix app/calc.py") == ()
+
+
+def test_tool_kind_execute_code_never_returns_empty_for_write_or_test():
+    assert tool_kind("execute_code", {"code": "write_file('a.py', 'x')"}) == "mutation"
+    assert tool_kind("execute_code", {"code": "import subprocess; subprocess.run(['pytest'])"}) == "test"
+    assert tool_kind("execute_code", {"code": "write_file('a.py', 'x'); run('pytest')"}) == "mutation"
+    assert tool_kind("execute_code", {"code": "print(read_file('a.py'))"}) == "read"
+    # Direct subprocess invocations are recognised, not just helper names.
+    # (String literal parsed by AST only; os.system is never executed.)
+    assert tool_kind("execute_code", {"code": "import os; os.system('python -m pytest -q')"}) == "test"
+
+
+def test_nervous_system_dual_stage_and_dynamic_budget_end_to_end(target: Path, monkeypatch: pytest.MonkeyPatch):
+    from hermes_nerve import nervous
+    from tests.test_nervous import ScriptedEngine
+
+    events = target.parent / "events"
+    events.mkdir()
+    monkeypatch.setenv("HERMES_NERVE_NERVOUS_EVENTS", str(events / "nervous.jsonl"))
+    monkeypatch.setenv("HERMES_NERVE_OUTCOMES", str(events / "outcomes.jsonl"))
+    monkeypatch.setenv("HERMES_NERVE_SESSION_PROGRESS_LEDGER", str(events / "ledger.json"))
+    monkeypatch.chdir(target.parent)
+
+    ScriptedEngine.reset()
+    system = nervous.NervousSystem(engine_factory=ScriptedEngine)
+    system.configure(enabled=True, admission_enabled=False, mode="correct_next")
+    system.start_turn(user_message="Fix target.py and run tests", session_id="e2e", turn_id="t1")
+
+    # Trip local-progress-stall with 12 read-only calls.
+    for idx in range(12):
+        system.observe_tool_call(
+            tool_name="read_file", args={"path": "target.py"}, status="ok",
+            result="x = 1", error_message="", tool_call_id=f"r{idx}", session_id="e2e", turn_id="t1",
+        )
+    assert system.status(turn_id="t1")["progress_challenge_issued"] is True
+
+    # Two dynamic write attempts that fail to change target.py on disk are admitted;
+    # the third is blocked by the progress guard.
+    dyn = {"code": "from pathlib import Path\ngetattr(Path(name), 'write_text')('x')\n"}
+    for idx in range(2):
+        cid = f"dyn-{idx}"
+        assert system.before_tool_call(
+            tool_name="execute_code", args=dyn, session_id="e2e", turn_id="t1", tool_call_id=cid,
+        ) is None
+        assert system.status(turn_id="t1")["relevant_mutation_attempts"] == 0
+        system.observe_tool_call(
+            tool_name="execute_code", args=dyn, status="ok",
+            result={"exit_code": 0, "output": ""}, error_message="",
+            tool_call_id=cid, session_id="e2e", turn_id="t1",
+        )
+    assert system.status(turn_id="t1")["unverified_dynamic_attempts"] == 2
+    assert system.status(turn_id="t1")["relevant_mutation_attempts"] == 0
+    blocked = system.before_tool_call(
+        tool_name="execute_code", args=dyn, session_id="e2e", turn_id="t1", tool_call_id="dyn-2",
+    )
+    assert blocked is not None and blocked["action"] == "block"
+
+    # A static write + pytest script is admitted by Stage 1 with zero premature credit,
+    # and Stage 2 credits both mutation and test in one call when the file really changes.
+    both = {"code": "write_file('target.py', 'x = 2\\n')\nimport subprocess\nsubprocess.run(['pytest', '-q'])\n"}
+    assert system.before_tool_call(
+        tool_name="execute_code", args=both, session_id="e2e", turn_id="t1", tool_call_id="both",
+    ) is None
+    assert system.status(turn_id="t1")["relevant_mutation_attempts"] == 0
+    assert system.status(turn_id="t1")["verified_test_passes"] == 0
+
+    target.write_text("x = 2\n", encoding="utf-8")
+    system.observe_tool_call(
+        tool_name="execute_code", args=both, status="ok",
+        result={"exit_code": 0, "output": "1 passed in 0.01s"}, error_message="",
+        tool_call_id="both", session_id="e2e", turn_id="t1",
+    )
+    state = system.status(turn_id="t1")
+    assert state["relevant_mutation_attempts"] == 1
+    assert state["verified_test_passes"] == 1
+    assert system.completion_gate(
+        turn_id="t1", session_id="e2e", coding=True, changed_paths=["target.py"], final_response="Done",
+    ) is None
