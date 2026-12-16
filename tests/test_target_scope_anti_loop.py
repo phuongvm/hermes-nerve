@@ -167,6 +167,24 @@ def test_protected_primary_checkouts_are_never_authorized(monkeypatch):
         assert verdict.relevant is False and verdict.reason == "primary_checkout"
 
 
+@pytest.mark.parametrize("primary", [
+    "O:/workspaces/oss/hermes-nerve",
+    "O:/workspaces/oss/hermes-agent",
+    "O:/workspaces/oss/crew",
+    "O:/workspaces/oss/9router",
+])
+def test_default_protected_primary_checkouts_enforced_when_env_unset(primary, monkeypatch):
+    monkeypatch.delenv("HERMES_NERVE_PROTECTED_PRIMARY_CHECKOUTS", raising=False)
+    for scope in (
+        TargetScope(mode="OPEN"),
+        TargetScope(mode="ADVISORY", authorized_roots=("O:/workspaces/oss",)),
+        TargetScope(mode="PINNED", pinned_paths=("src/parser.py",), authorized_roots=(primary,)),
+    ):
+        for candidate, cwd in ((f"{primary}/src/parser.py", None), ("src/parser.py", primary)):
+            verdict = RESOLVER.evaluate((candidate,), scope, cwd=cwd)
+            assert verdict.relevant is False and verdict.reason == "primary_checkout"
+
+
 # --- nervous integration ------------------------------------------------------
 
 def test_offline_corr_bf9cf4b8c678_msg780804_repro_has_no_exclusive_path_lock(system):
@@ -211,6 +229,17 @@ def test_trusted_host_roots_gate_relevance_before_scope(system, repos):
                              args={"path": str(linked / "src" / "app.py")}, tool_call_id="w-ok",
                              status="ok", result="ok")
     assert system.status(turn_id="t2")["relevant_mutation_attempts"] == 1
+
+
+def test_synthetic_relative_mutation_counts_when_cwd_is_protected_primary(system, monkeypatch):
+    monkeypatch.chdir("O:/workspaces/oss/hermes-nerve")
+    system.start_turn(user_message="Fix src/parser.py and run regression tests", session_id="s-cwd", turn_id="t-cwd")
+    system.observe_tool_call(
+        session_id="s-cwd", turn_id="t-cwd", tool_name="write_file",
+        args={"path": "src/parser.py", "content": "x = 2\n"},
+        tool_call_id="w-rel", status="ok", result="written",
+    )
+    assert system.status(turn_id="t-cwd")["relevant_mutation_attempts"] == 1
 
 
 # --- runner precision ------------------------------------------------------------

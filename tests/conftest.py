@@ -25,6 +25,7 @@ sys.path.insert(0, str(REPO))
 def _isolate_gate_storage(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_NERVE_GATE_EVENTS", str(tmp_path / "gate-events.jsonl"))
     monkeypatch.setenv("HERMES_NERVE_PREFERENCES", str(tmp_path / "preferences.json"))
+    monkeypatch.setenv("HERMES_NERVE_PROTECTED_PRIMARY_CHECKOUTS", "")
     yield
 
 
