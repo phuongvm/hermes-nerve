@@ -1135,11 +1135,271 @@ def _open_has_nonliteral_mode(node: ast.Call) -> bool:
     return False
 
 
-def _shell_command_mutates(command: str) -> bool:
-    """True when any segment of ``command`` performs a write, deletion, or release action."""
+def _shell_pipeline_stages(command: str) -> list[list[str]] | None:
+    """Split ``command`` into pipeline/chain stages (including ``|``) with original case preserved."""
+    command = _strip_subshell_parens(command)
+    command = re.sub(
+        r"(?<!\S)[A-Za-z]:\\[^\s'\";&|]+",
+        lambda m: re.sub(r"\\(?=[\w.@-])", "/", m.group()),
+        command,
+    )
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
+    lexer.whitespace = " \t\r\n"
+    lexer.whitespace_split = True
+    stages: list[list[str]] = []
+    current: list[str] = []
+    try:
+        for token in lexer:
+            if token == "&" and current and current[-1].endswith((">", "<")):
+                current.append(token)
+            elif re.fullmatch(r"(?:&&|\|\||[;|&]|\n)+", token):
+                if current:
+                    stages.append(current)
+                    current = []
+            else:
+                current.append(token)
+    except ValueError:
+        return None
+    if current:
+        stages.append(current)
+    return stages
+
+
+def _unwrap_stage_argv(argv: list[str]) -> list[str]:
+    """Strip leading env assignments, resource-control wrappers, and package launchers from ``argv``."""
+    idx = 0
+    while idx < len(argv):
+        head = PurePosixPath(argv[idx].replace("\\", "/")).name.lower()
+        if idx == 0 and head == "env":
+            idx += 1
+            while idx < len(argv):
+                tok = argv[idx]
+                if tok in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}:
+                    idx += 2
+                elif tok.startswith("-") and tok != "--":
+                    idx += 1
+                elif tok == "--":
+                    idx += 1
+                    break
+                elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+                    idx += 1
+                else:
+                    break
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", argv[idx]):
+            idx += 1
+            continue
+        if head == "nice" and idx + 3 <= len(argv) and argv[idx + 1] == "-n":
+            idx += 3
+            continue
+        if head == "taskset" and idx + 3 <= len(argv) and argv[idx + 1] in {"-c", "--cpu-list"}:
+            idx += 3
+            continue
+        if head == "timeout":
+            j = idx + 1
+            while j < len(argv) and argv[j].startswith("-"):
+                if argv[j] in {"-k", "--kill-after", "-s", "--signal"}:
+                    j += 2
+                elif argv[j] == "--":
+                    j += 1
+                    break
+                else:
+                    j += 1
+            if j < len(argv):
+                idx = j + 1
+                continue
+        if head in {"poetry", "pipenv", "pdm", "hatch", "rye"} and idx + 1 < len(argv) and argv[idx + 1].lower() == "run":
+            idx += 2
+            continue
+        if head == "conda" and idx + 1 < len(argv) and argv[idx + 1].lower() == "run":
+            j = idx + 2
+            while j < len(argv) and argv[j] in {"-n", "--name", "-p", "--prefix"}:
+                j += 2
+            idx = j
+            continue
+        if head in {"uv", "uvx"}:
+            j = idx + 1
+            if head == "uv":
+                if j >= len(argv) or argv[j].lower() != "run":
+                    break
+                j += 1
+            while j < len(argv) and argv[j].startswith("-"):
+                if argv[j] in {
+                    "--with", "--with-editable", "--with-requirements", "--project",
+                    "--directory", "--python", "--package", "--extra", "--group", "--from",
+                }:
+                    j += 2
+                elif argv[j] == "--":
+                    j += 1
+                    break
+                else:
+                    j += 1
+            idx = j
+            continue
+        break
+    return argv[idx:]
+
+
+def _shell_command_invokes_inline_code(command: str, _depth: int = 0) -> bool:
+    """True when any stage of ``command`` invokes an inline code interpreter (``python -c``, ``pwsh -c``, ``node -e``, ...)."""
+    if not command.strip() or _depth > 4:
+        return False
+    stages = _shell_pipeline_stages(command)
+    if stages is None:
+        return True
+    for raw_argv in stages:
+        argv = _unwrap_stage_argv(raw_argv)
+        if not argv:
+            continue
+        exe = PurePosixPath(argv[0].replace("\\", "/")).name.lower()
+        rest = argv[1:]
+        if exe in {"bash", "sh", "zsh", "dash", "ksh"}:
+            i = 0
+            while i < len(rest):
+                arg = rest[i]
+                if arg == "--" or not arg.startswith("-"):
+                    break
+                if arg == "-c" or (not arg.startswith("--") and "c" in arg[1:]):
+                    inner = rest[i + 1] if i + 1 < len(rest) else ""
+                    if _shell_command_invokes_inline_code(inner, _depth + 1):
+                        return True
+                    break
+                i += 1
+            continue
+        if exe in {"cmd", "cmd.exe"}:
+            for i, arg in enumerate(rest):
+                if arg.lower() in {"/c", "/k"}:
+                    if _shell_command_invokes_inline_code(" ".join(rest[i + 1:]), _depth + 1):
+                        return True
+                    break
+            continue
+        if re.fullmatch(r"(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?", exe):
+            i = 0
+            stop_python = False
+            while i < len(rest) and not stop_python:
+                arg = rest[i]
+                if arg in {"--", "-m"} or not arg.startswith("-"):
+                    break
+                if arg == "-c" or arg.startswith("-c"):
+                    return True
+                if arg in {"-W", "-X", "--check-hash-based-pycs"}:
+                    i += 2
+                    continue
+                if arg.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+                    i += 1
+                    continue
+                if not arg.startswith("--"):
+                    for ch in arg[1:]:
+                        if ch == "c":
+                            return True
+                        if ch == "m":
+                            stop_python = True
+                            break
+                        if ch in {"W", "X"}:
+                            break
+                i += 1
+            continue
+        if exe in _POWERSHELL_EXES:
+            i = 0
+            while i < len(rest):
+                low = rest[i].lower().split(":", 1)[0]
+                if low in {"-file", "-f", "--"} or not low.startswith("-"):
+                    break
+                if low in {"-c", "-command", "-ec", "-enc", "-encodedcommand"} or low.startswith(("-comm", "-encodedc")):
+                    return True
+                if low in {
+                    "-executionpolicy", "-ep", "-ex", "-configurationname", "-config",
+                    "-inputformat", "-if", "-outputformat", "-of", "-windowstyle", "-w",
+                    "-workingdirectory", "-wd", "-settingsfile", "-custompipename",
+                } and ":" not in rest[i]:
+                    i += 2
+                    continue
+                i += 1
+            continue
+        if exe in {"node", "node.exe"}:
+            i = 0
+            while i < len(rest):
+                arg = rest[i]
+                if arg == "--" or not arg.startswith("-"):
+                    break
+                if (
+                    arg in {"-e", "--eval", "-p", "--print"}
+                    or arg.startswith(("--eval=", "--print="))
+                    or (not arg.startswith("--") and arg.startswith(("-e", "-p")))
+                ):
+                    return True
+                if arg in {
+                    "-r", "--require", "--import", "--loader", "--experimental-loader",
+                    "-C", "--conditions", "--input-type", "--env-file",
+                }:
+                    i += 2
+                    continue
+                i += 1
+            continue
+        if exe in {"ruby", "ruby.exe"}:
+            i = 0
+            while i < len(rest):
+                arg = rest[i]
+                if arg == "--" or not arg.startswith("-"):
+                    break
+                if arg == "-e" or (
+                    not arg.startswith("--")
+                    and not arg.startswith(("-I", "-r", "-C", "-E", "-F", "-K"))
+                    and "e" in arg[1:]
+                ):
+                    return True
+                if arg in {"-I", "-r", "-C", "-E", "-F", "-K"}:
+                    i += 2
+                    continue
+                i += 1
+            continue
+        if exe in {"perl", "perl.exe"}:
+            i = 0
+            while i < len(rest):
+                arg = rest[i]
+                if arg == "--" or not arg.startswith("-"):
+                    break
+                if arg in {"-e", "-E"} or (
+                    not arg.startswith("--")
+                    and not arg.startswith(("-I", "-M", "-m", "-x", "-C"))
+                    and ("e" in arg[1:] or "E" in arg[1:])
+                ):
+                    return True
+                if arg in {"-I", "-M", "-m", "-x", "-C"}:
+                    i += 2
+                    continue
+                i += 1
+            continue
+    return False
+
+
+def _shell_command_mutates(command: str, _depth: int = 0) -> bool:
+    """True when any segment or pipeline stage of ``command`` performs a write, deletion, or release action."""
+    if _depth > 4:
+        return False
     if is_release_action("terminal", {"command": command}):
         return True
-    for raw_seg in _shell_segments(command):
+    candidates = list(_shell_segments(command))
+    stages = _shell_pipeline_stages(command)
+    if stages:
+        for raw_argv in stages:
+            argv = _unwrap_stage_argv(raw_argv)
+            if not argv:
+                continue
+            exe = PurePosixPath(argv[0].replace("\\", "/")).name.lower()
+            rest = argv[1:]
+            if exe in {"bash", "sh", "zsh", "dash", "ksh"}:
+                for i, arg in enumerate(rest):
+                    if arg == "--" or not arg.startswith("-"):
+                        break
+                    if arg == "-c" or (not arg.startswith("--") and "c" in arg[1:]):
+                        if i + 1 < len(rest) and _shell_command_mutates(rest[i + 1], _depth + 1):
+                            return True
+                        break
+            stage_str = shlex.join(argv).lower()
+            if stage_str not in candidates:
+                candidates.append(stage_str)
+    for raw_seg in candidates:
         seg = _strip_command_prefix(raw_seg)
         if _release_segment(seg):
             return True
@@ -1191,17 +1451,21 @@ def _eval_ast_values(
     if isinstance(node, ast.Name):
         return env.get(node.id, ())
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = [v for v in _eval_ast_values(node.left, env, depth + 1) if isinstance(v, str)]
-        if not left:
+        left_vals = _eval_ast_values(node.left, env, depth + 1)
+        if not left_vals:
             return ()
-        right = [v for v in _eval_ast_values(node.right, env, depth + 1) if isinstance(v, str)]
-        if not right:
+        right_vals = _eval_ast_values(node.right, env, depth + 1)
+        if not right_vals:
             return ()
         joined: list[_AstVal] = []
-        for l_str in left:
-            for r_str in right:
-                if len(l_str) + len(r_str) <= _AST_MAX_STRING_LEN:
-                    joined.append(l_str + r_str)
+        for l_val in left_vals:
+            for r_val in right_vals:
+                if isinstance(l_val, str) and isinstance(r_val, str):
+                    if len(l_val) + len(r_val) <= _AST_MAX_STRING_LEN:
+                        joined.append(l_val + r_val)
+                elif isinstance(l_val, tuple) and isinstance(r_val, tuple):
+                    if len(l_val) + len(r_val) <= _AST_MAX_CANDIDATES:
+                        joined.append(l_val + r_val)
                 if len(joined) >= _AST_MAX_CANDIDATES:
                     return _dedup_vals(joined)
         return _dedup_vals(joined)
@@ -1333,9 +1597,7 @@ def _val_to_command_strings(val: _AstVal) -> list[str]:
         parts: list[str] = []
         for item in val:
             if isinstance(item, str):
-                has_space = any(c.isspace() for c in item)
-                quoted = f'"{item}"' if has_space and not item.startswith(('"', "'")) else item
-                parts.append(quoted)
+                parts.append(shlex.quote(item))
             elif item is None:
                 parts.append("__dynamic_arg__")
             else:
@@ -1536,18 +1798,28 @@ def _resolve_shell_commands(tree: ast.Module) -> list[str]:
     return commands
 
 
-def _execute_code_static(args: dict[str, Any] | None) -> ToolSemantics:
-    """Stage 1: static AST inspection of an execute_code script."""
+_DYNAMIC_EXEC_OR_IMPORT_CALLS = frozenset({
+    "exec", "eval", "compile", "__import__", "import_module", "execfile",
+})
+
+
+def _analyze_execute_code_static(args: dict[str, Any] | None) -> tuple[ToolSemantics, bool]:
+    """Return ``(stage1_semantics, clean_test_runner)`` from static AST inspection."""
     code = str((args or {}).get("code") or "")
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError):
-        return ToolSemantics(tool_name="execute_code")
+        return ToolSemantics(tool_name="execute_code"), False
     is_mutation = is_read = is_search = dynamic = False
     saw_shell_test = saw_python_test_runner = shell_mutation = False
     paths: list[str] = []
 
     fs_mod_aliases = set(_STDLIB_FS_MUTATION_MODULES)
+    builtins_mod_aliases = {"builtins", "__builtins__"}
+    open_aliases = {"open"}
+    write_helper_aliases = set(_STATIC_WRITE_HELPERS)
+    dynamic_call_aliases = set(_DYNAMIC_EXEC_OR_IMPORT_CALLS)
+    getattr_aliases = {"getattr"}
     imported_fs_funcs: set[str] = set()
     test_mod_aliases = {"pytest", "unittest"}
     imported_test_mains: set[str] = set()
@@ -1555,20 +1827,71 @@ def _execute_code_static(args: dict[str, Any] | None) -> ToolSemantics:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root_mod = alias.name.split(".", 1)[0]
-                if root_mod in _STDLIB_FS_MUTATION_MODULES:
+                if root_mod == "importlib":
+                    dynamic = True
+                elif root_mod in _STDLIB_FS_MUTATION_MODULES:
                     fs_mod_aliases.add(alias.asname or root_mod)
+                elif root_mod == "builtins":
+                    builtins_mod_aliases.add(alias.asname or root_mod)
                 elif root_mod in {"pytest", "unittest"}:
                     test_mod_aliases.add(alias.asname or root_mod)
         elif isinstance(node, ast.ImportFrom):
             root_mod = (node.module or "").split(".", 1)[0]
+            if root_mod == "importlib":
+                dynamic = True
             if root_mod in _STDLIB_FS_MUTATION_MODULES:
                 for alias in node.names:
-                    if alias.name in _STDLIB_FS_MUTATION_FUNCS:
+                    if alias.name in _STDLIB_FS_MUTATION_FUNCS or alias.name == "write":
                         imported_fs_funcs.add(alias.asname or alias.name)
             elif root_mod in {"pytest", "unittest"}:
                 for alias in node.names:
                     if alias.name == "main":
                         imported_test_mains.add(alias.asname or alias.name)
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if alias.name == "open" and root_mod in {"builtins", "io", "codecs"}:
+                    open_aliases.add(bound)
+                elif alias.name in _STATIC_WRITE_HELPERS:
+                    write_helper_aliases.add(bound)
+                elif alias.name in _DYNAMIC_EXEC_OR_IMPORT_CALLS:
+                    dynamic_call_aliases.add(bound)
+                elif alias.name == "getattr":
+                    getattr_aliases.add(bound)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+            src_id = node.value.id
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    if src_id in fs_mod_aliases:
+                        fs_mod_aliases.add(target.id)
+                    if src_id in builtins_mod_aliases:
+                        builtins_mod_aliases.add(target.id)
+
+    direct_call_func_ids = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    attr_receiver_ids = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    aliased_danger_names = (
+        open_aliases
+        | write_helper_aliases
+        | imported_fs_funcs
+        | dynamic_call_aliases
+        | getattr_aliases
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and id(node) not in direct_call_func_ids:
+            if node.id in aliased_danger_names:
+                dynamic = True
+            elif node.id in (fs_mod_aliases | builtins_mod_aliases) and id(node) not in attr_receiver_ids:
+                dynamic = True
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and id(node) not in direct_call_func_ids:
+            if node.attr in ((_PATH_WRITE_METHODS - {"replace"}) | write_helper_aliases | (_STDLIB_FS_MUTATION_FUNCS - {"replace"})):
+                dynamic = True
+            elif (
+                isinstance(node.value, ast.Name)
+                and node.value.id in (fs_mod_aliases | builtins_mod_aliases | {"io", "codecs", "importlib", "pathlib"})
+                and node.attr in {"open", "replace", "write", "writelines", "exec", "eval", "compile", "__import__", "import_module"}
+            ):
+                dynamic = True
 
     def _add_literal_path(value: str | None) -> None:
         if value is None:
@@ -1588,31 +1911,54 @@ def _execute_code_static(args: dict[str, Any] | None) -> ToolSemantics:
         if not isinstance(node, ast.Call):
             continue
         name = _call_name(node)
-        if name == "getattr" and len(node.args) >= 2:
+        if name in getattr_aliases:
+            if len(node.args) < 2 or any(isinstance(a, ast.Starred) for a in node.args[:2]):
+                dynamic = True
+                continue
             attr = _literal_str(node.args[1])
-            if (
+            if attr is None or (
                 attr in _PATH_WRITE_METHODS
-                or attr in _STATIC_WRITE_HELPERS
+                or attr in write_helper_aliases
                 or attr in _STDLIB_FS_MUTATION_FUNCS
+                or attr in open_aliases
+                or attr in dynamic_call_aliases
+                or attr in getattr_aliases
+                or attr in _SHELL_RUNNERS
+                or attr in {"write", "writelines"}
             ):
                 dynamic = True
+            continue
+        if (
+            (isinstance(node.func, ast.Name) and node.func.id in dynamic_call_aliases)
+            or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"exec", "eval", "__import__", "import_module", "exec_module", "load_module"}
+            )
+            or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "compile"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in builtins_mod_aliases
+            )
+        ):
+            dynamic = True
             continue
         is_stdlib_fs_call = (
             (
                 isinstance(node.func, ast.Attribute)
                 and isinstance(node.func.value, ast.Name)
                 and node.func.value.id in fs_mod_aliases
-                and name in _STDLIB_FS_MUTATION_FUNCS
+                and (name in _STDLIB_FS_MUTATION_FUNCS or name == "write")
             )
             or (
                 isinstance(node.func, ast.Name)
                 and (name in _STDLIB_FS_MUTATION_FUNCS or name in imported_fs_funcs)
             )
         )
-        if name in _STATIC_WRITE_HELPERS:
+        if name in write_helper_aliases:
             is_mutation = True
             _note_path(_first_literal_path(node))
-        elif name == "open":
+        elif name in open_aliases:
             if _open_mode_writes(node):
                 is_mutation = True
                 _note_path(_first_literal_path(node))
@@ -1623,7 +1969,9 @@ def _execute_code_static(args: dict[str, Any] | None) -> ToolSemantics:
                 is_read = True
         elif is_stdlib_fs_call:
             is_mutation = True
-            if name in _TWO_ARG_DEST_FS_FUNCS:
+            if name == "write":
+                dynamic = True
+            elif name in _TWO_ARG_DEST_FS_FUNCS:
                 if name in {"rename", "renames", "replace", "move"}:
                     _add_literal_path(_first_literal_path(node))
                 _note_path(_second_literal_dest_path(node))
@@ -1651,25 +1999,42 @@ def _execute_code_static(args: dict[str, Any] | None) -> ToolSemantics:
             saw_python_test_runner = True
 
     for cand in _resolve_shell_commands(tree):
+        inline_code = _shell_command_invokes_inline_code(cand)
+        if inline_code:
+            dynamic = True
         if _shell_command_mutates(cand) or tool_kind("terminal", {"command": cand}) == "mutation":
             shell_mutation = True
-        elif tool_kind("terminal", {"command": cand}) == "test" and not test_result_masked(cand):
+        elif not inline_code and tool_kind("terminal", {"command": cand}) == "test" and not test_result_masked(cand):
             saw_shell_test = True
 
-    is_test = (
+    clean_test_runner = (
         (saw_shell_test or saw_python_test_runner)
         and not dynamic
         and not shell_mutation
     )
-    return ToolSemantics(
-        is_mutation=is_mutation,
-        is_test=is_test,
-        is_read=is_read and not is_mutation and not dynamic,
-        is_search=is_search,
-        dynamic_mutation_intent=dynamic and not is_mutation,
-        mutated_paths=tuple(paths[:32]),
-        tool_name="execute_code",
+    is_test = (
+        (saw_shell_test or saw_python_test_runner)
+        and not dynamic
+        and not shell_mutation
+        and not is_mutation
     )
+    return (
+        ToolSemantics(
+            is_mutation=is_mutation,
+            is_test=is_test,
+            is_read=is_read and not is_mutation and not dynamic,
+            is_search=is_search,
+            dynamic_mutation_intent=dynamic and not is_mutation,
+            mutated_paths=tuple(paths[:32]),
+            tool_name="execute_code",
+        ),
+        clean_test_runner,
+    )
+
+
+def _execute_code_static(args: dict[str, Any] | None) -> ToolSemantics:
+    """Stage 1: static AST inspection of an execute_code script."""
+    return _analyze_execute_code_static(args)[0]
 
 
 def classify_pre_call(tool_name: str, args: dict[str, Any] | None = None) -> ToolSemantics:
@@ -1775,7 +2140,7 @@ def classify_post_call(
             is_release_action=pre.is_release_action, mutated_paths=pre.mutated_paths,
             test_passed=passed, exit_code=code, tool_name=selected,
         )
-    static = _execute_code_static(args)
+    static, clean_test_runner = _analyze_execute_code_static(args)
     envelope = _result_envelope(result)
     code = envelope.get("exit_code") if isinstance(envelope.get("exit_code"), int) else None
     failed = bool(error_message) or str(status or "").strip().lower() in {"error", "failed", "blocked", "failure"}
@@ -1786,12 +2151,13 @@ def classify_post_call(
     changed = tuple(p for p in candidates if p in after and after[p] != before.get(p, ""))
 
     saw_receipt_test, receipt_passed, receipt_code = _receipt_test_evidence(envelope)
-    is_test = static.is_test or saw_receipt_test
+    post_static_test = static.is_test or (clean_test_runner and bool(changed))
+    is_test = post_static_test or saw_receipt_test
     if saw_receipt_test:
         passed = receipt_passed and not failed
     else:
         output = envelope.get("output", result if not envelope else "")
-        passed = bool(static.is_test) and not failed and code == 0 and test_succeeded(status, output, error_message)
+        passed = bool(post_static_test) and not failed and code == 0 and test_succeeded(status, output, error_message)
     return ToolSemantics(
         is_mutation=bool(changed),
         is_test=is_test,

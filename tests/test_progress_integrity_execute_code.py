@@ -508,6 +508,7 @@ def test_execute_code_negative_controls_reject_fake_tests_and_hidden_writes():
     for code in stdlib_mut_and_test:
         pre = classify_pre_call("execute_code", {"code": code})
         assert pre.is_mutation is True, code
+        assert pre.is_test is False, code
         assert pre.primary_kind == "mutation", code
         assert tool_kind("execute_code", {"code": code}) == "mutation", code
 
@@ -554,3 +555,88 @@ def test_bounded_ast_resolver_resists_cycles_and_combinatorial_blowup():
     lines.append("terminal(x21)")
     sem_exp = classify_pre_call("execute_code", {"code": "\n".join(lines)})
     assert isinstance(sem_exp, ToolSemantics)
+
+
+def test_execute_code_static_hardens_dynamic_write_evasions_and_list_concat():
+    # 1. Static mutation + test runner is never is_test=True in Stage 1.
+    static_mut_plus_test = (
+        "import pytest\nopen('src/a.py', 'w').write('x=1')\npytest.main(['-q'])",
+        "import subprocess, pathlib\npathlib.Path('src/a.py').write_text('x')\nsubprocess.run(['pytest', '-q'])",
+        "import subprocess\nwrite_file('src/a.py', 'x')\nsubprocess.run(['pytest', '-q'])",
+        "import io, pytest\nio.open('src/a.py', 'w').write('x')\npytest.main([])",
+    )
+    for code in static_mut_plus_test:
+        pre = classify_pre_call("execute_code", {"code": code})
+        assert pre.is_mutation is True, code
+        assert pre.is_test is False, code
+        assert tool_kind("execute_code", {"code": code}) == "mutation", code
+
+    # 2(a)-(d). Dynamic write evasions combined with pytest.main / subprocess test runners.
+    dynamic_evasions = (
+        # (a) getattr with non-literal attribute or resolved write/exec/runner attribute
+        "import subprocess, pathlib\ngetattr(pathlib.Path('a'), 'write_' + 'text')('x')\nsubprocess.run(['pytest'])",
+        "import pytest, pathlib\nattr = 'write_text'\ngetattr(pathlib.Path('a'), attr)('x')\npytest.main(['-q'])",
+        "import builtins, pytest\ngetattr(builtins, 'open')('src/a.py', 'w').write('x')\npytest.main(['-q'])",
+        # (b) exec, eval, compile, __import__, importlib / import_module
+        "import pytest\nexec(\"open('src/a.py', 'w').write('x')\")\npytest.main(['-q'])",
+        "import pytest\neval(compile(\"__import__('os').remove('a')\", 'x', 'eval'))\npytest.main([])",
+        "import pytest\n__import__('os').remove('src/a.py')\npytest.main(['-q'])",
+        "import importlib, pytest\nimportlib.import_module('os').remove('a')\npytest.main([])",
+        "from importlib import import_module\nimport pytest\nimport_module('shutil').rmtree('a')\npytest.main([])",
+        # (c) open or _STATIC_WRITE_HELPERS referenced as a bare ast.Name value
+        "import pytest\nf = open\nf('src/a.py', 'w').write('x')\npytest.main(['-q'])",
+        "import subprocess\nwf = write_file\nwf('src/a.py', 'x')\nsubprocess.run(['pytest', '-q'])",
+        "import pytest\n[patch][0]('src/a.py', 'old', 'new')\npytest.main(['-q'])",
+        # (d) inline interpreter code invocations in resolved shell/subprocess commands
+        "import subprocess\nsubprocess.run(['python', '-c', \"open('src/a.py','w').write('x')\"])\nsubprocess.run(['pytest'])",
+        "import subprocess\nsubprocess.run('python3 -c \"import os; os.remove(\\'a\\')\" && pytest -q', shell=True)",
+        "import subprocess\nsubprocess.run(['py', '-3', '-c', \"open('a.py','w').write('x')\"])\nsubprocess.run(['pytest'])",
+        "import subprocess\nsubprocess.run(['pwsh', '-NoProfile', '-Command', 'Set-Content a.py x'])\nsubprocess.run(['pytest'])",
+        "import subprocess\nsubprocess.run(['pwsh', '-c', 'Remove-Item a.py'])\nsubprocess.run(['pytest'])",
+        "import subprocess\nsubprocess.run(['node', '-e', \"require('fs').writeFileSync('a.py','x')\"])\nsubprocess.run(['pytest'])",
+        "import subprocess\nsubprocess.run(['ruby', '-e', \"File.write('a.py','x')\"])\nsubprocess.run(['pytest'])",
+        "import subprocess\nsubprocess.run(['perl', '-e', \"unlink 'a.py'\"])\nsubprocess.run(['pytest'])",
+    )
+    for code in dynamic_evasions:
+        pre = classify_pre_call("execute_code", {"code": code})
+        assert pre.dynamic_mutation_intent is True, code
+        assert pre.is_test is False, code
+        assert tool_kind("execute_code", {"code": code}) != "test", code
+
+    # Variable-held fs module and piped tee writer are also rejected as tests.
+    extra_hidden_writes = (
+        "import os, pytest\nm = os\nm.remove('a')\npytest.main([])",
+        "import subprocess\nsubprocess.run('python -m pytest | tee src/a.py', shell=True)",
+    )
+    for code in extra_hidden_writes:
+        pre = classify_pre_call("execute_code", {"code": code})
+        assert pre.is_test is False, code
+        assert tool_kind("execute_code", {"code": code}) != "test", code
+
+    # List + list concatenation resolves cleanly and stays bounded; benign constructs do not false-positive.
+    benign_tests = (
+        "import subprocess\nbase = ['python', '-m', 'pytest']\nargs = base + ['-q', 'tests/test_x.py']\nr = subprocess.run(args)\n",
+        "import subprocess\nargs = ['python', '-m', 'pytest']\nargs += ['-q', 'tests/test_x.py']\nsubprocess.run(args)\n",
+        "import re, subprocess\npat = re.compile(r'\\d+ passed')\nr = subprocess.run(['python', '-m', 'pytest', '-c', 'pyproject.toml', '-q'])\nprint(getattr(r, 'returncode', 1))\n",
+    )
+    for code in benign_tests:
+        pre = classify_pre_call("execute_code", {"code": code})
+        assert pre.is_test is True, code
+        assert pre.is_mutation is False, code
+        assert pre.dynamic_mutation_intent is False, code
+        assert tool_kind("execute_code", {"code": code}) == "test", code
+
+    # List + list concatenation composing python -c is still caught as dynamic inline interpreter code.
+    composed_inline = (
+        "import subprocess\nbase = ['python']\nsubprocess.run(base + ['-c', \"open('a.py','w').write('x')\"])\nsubprocess.run(['pytest'])\n"
+    )
+    pre_inline = classify_pre_call("execute_code", {"code": composed_inline})
+    assert pre_inline.dynamic_mutation_intent is True
+    assert pre_inline.is_test is False
+
+    # Boundedness under repeated list doubling.
+    list_lines = ["import subprocess", "a0 = ['pytest', '-q']"]
+    for i in range(1, 20):
+        list_lines.append(f"a{i} = a{i - 1} + a{i - 1}")
+    list_lines.append("subprocess.run(a19)")
+    assert isinstance(classify_pre_call("execute_code", {"code": "\n".join(list_lines)}), ToolSemantics)
