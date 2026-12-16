@@ -444,8 +444,11 @@ _NEGATED_CHANGE_RE = re.compile(
     re.IGNORECASE,
 )
 # A question is analysis inside a read-only review: drop each sentence that ends
-# in "?" (bounded by sentence punctuation or a newline).
-_INTERROGATIVE_SENTENCE_RE = re.compile(r"[^.!?\n]*\?")
+# in "?" without breaking at dots inside filenames/versions ("nervous.py", "v1.2")
+# or line-leading list numbers ("1. Would you refactor ...?").
+_INTERROGATIVE_SENTENCE_RE = re.compile(
+    r"(?:(?:^|(?<=\n))\s*\d+\.\s*)?(?:[^;!?\n.]|\.(?!\s))*\?",
+)
 # Modal hypotheticals ("would it be safer to implement X", "whether we should
 # update Y") describe options, not orders. Conditionals ("if ..., fix X") are
 # deliberately NOT stripped: they remain real imperatives.
