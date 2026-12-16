@@ -168,8 +168,9 @@ INTAKE_INVOCATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Background process completion receipts are matched exclusively by the full-envelope check in harness_instructions_message().
 SYSTEM_DELIVERY_RE = re.compile(
-    r'^(?:\[IMPORTANT:\s*Background process\b|Nerve completion integrity check:\b|\[System\b|\[The user reacted\b'
+    r'^(?:Nerve completion integrity check:\b|\[System\b|\[The user reacted\b'
     r'|\[Continuing toward your standing goal\b|\[Continuing toward this kanban task\b)',
     re.IGNORECASE,
 )

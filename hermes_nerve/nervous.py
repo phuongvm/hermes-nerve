@@ -2284,8 +2284,14 @@ class NervousSystem:
                     full_wt_paths = [os.path.join(worktree_transition.toplevel, vp) for vp in worktree_transition.verified_paths]
                     wt_scope_ok = self._scope_resolver.evaluate(full_wt_paths, scope_for_obs).relevant
             with self._lock:
+                is_prereq = (
+                    bool(raw_call_id and raw_call_id in state.progress.admitted_prerequisite_calls)
+                    or str(kwargs.get("error_type") or "").startswith("prerequisite_")
+                )
                 boot_skill_exempt = (
-                    not is_failure
+                    state.task_intent_disposition != "trusted"
+                    and not is_prereq
+                    and not is_failure
                     and is_boot_or_skill_overhead(tool_name, args)
                     and bool(action_fp)
                     and action_fp not in state.progress.exempt_boot_skill_fps
@@ -2296,10 +2302,6 @@ class NervousSystem:
                 else:
                     state.progress.tool_actions += 1
                 kind = _guard_kind(tool_name, args)
-                is_prereq = (
-                    bool(raw_call_id and raw_call_id in state.progress.admitted_prerequisite_calls)
-                    or str(kwargs.get("error_type") or "").startswith("prerequisite_")
-                )
                 guard_disp = "prerequisite_observed" if is_prereq else "observed"
                 verified_wt_mutation = False
                 if exec_semantics is not None:
