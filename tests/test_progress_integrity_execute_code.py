@@ -339,3 +339,218 @@ def test_nervous_system_dual_stage_and_dynamic_budget_end_to_end(target: Path, m
     assert system.completion_gate(
         turn_id="t1", session_id="e2e", coding=True, changed_paths=["target.py"], final_response="Done",
     ) is None
+
+
+def test_dynamic_ast_execute_code_test_runners_recognized_in_stage1_and_guarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from hermes_nerve import nervous
+
+    # Historical #782170 pattern: ThreadPoolExecutor.map(lambda x: terminal(env + x[1] + ')'), jobs)
+    code_782170 = (
+        "from hermes_tools import terminal\n"
+        "from concurrent.futures import ThreadPoolExecutor\n"
+        "w = 'O:/workspaces/.worktrees/wt-nerve-peer-'\n"
+        "env = '(export HERMES_HOME=$(mktemp -d \"O:/tmp/nerve.XXXX\") && test -d \"$HERMES_HOME\" && unset PYTHONPATH && '\n"
+        "py = 'O:/workspaces/oss/hermes-agent/.venv/Scripts/python.exe -B -E '\n"
+        "cmd = 'export HERMES_TASK_INTENT_HOST=O:/workspaces/oss/hermes-agent && ' + py + '-m pytest -p no:cacheprovider -q tests/test_nervous.py'\n"
+        "gate = '\"C:/Program Files/PowerShell/7/pwsh.exe\" -NoProfile -File O:/workspaces/scripts/daily-sync-watchdog.ps1 -GateOnly -Target ' + w + 'progress'\n"
+        "jobs = [('baseline', cmd), ('progress', cmd), ('progress', gate)]\n"
+        "res = list(ThreadPoolExecutor(3).map(lambda x: terminal(env + x[1] + ')', workdir=w + x[0], timeout=195), jobs))\n"
+        "print(terminal('printf \"%s\\\\n\" \"$HERMES_HOME\" && git diff --check && git --no-optional-locks status -sb', workdir=w + 'progress'))\n"
+    )
+    pre_782170 = classify_pre_call("execute_code", {"code": code_782170})
+    assert pre_782170.is_test is True
+    assert pre_782170.is_mutation is False
+    assert pre_782170.dynamic_mutation_intent is False
+    assert tool_kind("execute_code", {"code": code_782170}) == "test"
+
+    valid_variants = (
+        # Tuple-unpacked for-loop over variable container
+        "from hermes_tools import terminal\n"
+        "cmd = 'pytest -q tests/test_a.py'\n"
+        "jobs = [('a', cmd), ('b', 'git diff --check')]\n"
+        "for _, c in jobs:\n"
+        "    terminal(c)\n",
+        # List comprehension with tuple unpacking
+        "from hermes_tools import terminal\n"
+        "cmd = 'python -m pytest -q'\n"
+        "jobs = [('a', cmd)]\n"
+        "out = [terminal(c) for _, c in jobs]\n",
+        # Constant integer subscript into container
+        "from hermes_tools import terminal\n"
+        "jobs = [('a', 'pytest -q'), ('b', 'echo hi')]\n"
+        "terminal(jobs[0][1])\n",
+        # f-string command composition (resolved and unresolved placeholder)
+        "from hermes_tools import terminal\n"
+        "py = 'python'\n"
+        "terminal(f'{py} -m pytest -q {unknown_target()}')\n",
+        # Subprocess argv list stored in variable and str.join
+        "import subprocess\n"
+        "argv = ['python', '-m', 'pytest', '-q']\n"
+        "subprocess.run(argv)\n",
+        "from hermes_tools import terminal\n"
+        "terminal(' '.join(['pytest', '-q']))\n",
+        # Outer subshell parens around single test command
+        "from hermes_tools import terminal\n"
+        "terminal('(pytest -q)')\n",
+        # Benign str.replace(old, new) does not masquerade as Path.replace(target)
+        "from hermes_tools import terminal\n"
+        "raw = 'pytest --placeholder'\n"
+        "c = raw.replace('--placeholder', '-q')\n"
+        "terminal(c)\n",
+        # Direct Python AST test runner entrypoints
+        "import pytest\npytest.main(['-q', 'tests/'])\n",
+        "import unittest\nunittest.main()\n",
+    )
+    for snippet in valid_variants:
+        sem = classify_pre_call("execute_code", {"code": snippet})
+        assert sem.is_test is True, snippet
+        assert sem.is_mutation is False, snippet
+        assert tool_kind("execute_code", {"code": snippet}) == "test", snippet
+
+    # Stage 2 5-positional call compatibility with status="completed"
+    post_ok = classify_post_call(
+        "execute_code",
+        {"code": "from hermes_tools import terminal\nterminal('pytest -q')\n"},
+        "completed",
+        '{"output": "5 passed in 0.01s", "exit_code": 0}',
+        "",
+    )
+    assert post_ok.is_test is True
+    assert post_ok.test_passed is True
+
+    # Guard v3 GUARDED integration: admits 2 baseline tests (including #782170), blocks fake & 3rd test
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HERMES_NERVE_NERVOUS_EVENTS", str(tmp_path / "nervous.jsonl"))
+    monkeypatch.setenv("HERMES_NERVE_OUTCOMES", str(tmp_path / "outcomes.jsonl"))
+    monkeypatch.setenv("HERMES_NERVE_SESSION_PROGRESS_LEDGER", str(tmp_path / "ledger.json"))
+    with nervous.NervousSystem(engine_factory=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline"))) as ns:
+        ns.configure(
+            enabled=True, admission_enabled=False, mode="correct_next",
+            call_threshold=1.0, local_learning=False, policy_memory_enabled=False,
+        )
+        ns.start_turn(
+            user_message="Refactor the parser subsystem across modules and run pytest.",
+            session_id="s-guarded", turn_id="t-guarded",
+        )
+        for i in range(16):
+            assert ns.before_tool_call(
+                session_id="s-guarded", turn_id="t-guarded", tool_call_id=f"r-{i}",
+                tool_name="read_file", args={"path": f"src/m_{i}.py"},
+            ) is None
+            ns.observe_tool_call(
+                session_id="s-guarded", turn_id="t-guarded", tool_call_id=f"r-{i}",
+                tool_name="read_file", args={"path": f"src/m_{i}.py"}, status="ok", result="ok",
+            )
+        assert ns.status(turn_id="t-guarded")["guard_phase"] == "GUARDED"
+
+        # 1st baseline test: dynamic execute_code (#782170) -> ADMITTED
+        assert ns.before_tool_call(
+            session_id="s-guarded", turn_id="t-guarded", tool_call_id="b1",
+            tool_name="execute_code", args={"code": code_782170},
+        ) is None
+        ns.observe_tool_call(
+            session_id="s-guarded", turn_id="t-guarded", tool_call_id="b1",
+            tool_name="execute_code", args={"code": code_782170},
+            status="ok", result='{"output": "10 passed", "exit_code": 0}',
+        )
+        assert ns.status(turn_id="t-guarded")["guard_phase"] == "GUARDED"
+
+        # Fake execute_code under GUARDED -> BLOCKED
+        fake_verdict = ns.before_tool_call(
+            session_id="s-guarded", turn_id="t-guarded", tool_call_id="bfake",
+            tool_name="execute_code", args={"code": 'print("5 passed in 0.01s")'},
+        )
+        assert isinstance(fake_verdict, dict) and fake_verdict.get("action") == "block"
+
+        # 2nd baseline test -> ADMITTED
+        assert ns.before_tool_call(
+            session_id="s-guarded", turn_id="t-guarded", tool_call_id="b2",
+            tool_name="terminal", args={"command": "pytest -q tests/test_other.py"},
+        ) is None
+        ns.observe_tool_call(
+            session_id="s-guarded", turn_id="t-guarded", tool_call_id="b2",
+            tool_name="terminal", args={"command": "pytest -q tests/test_other.py"},
+            status="ok", result='{"output": "1 failed", "exit_code": 1}',
+        )
+
+        # 3rd baseline test without mutation -> BLOCKED
+        third_verdict = ns.before_tool_call(
+            session_id="s-guarded", turn_id="t-guarded", tool_call_id="b3",
+            tool_name="execute_code",
+            args={"code": "from hermes_tools import terminal\nc = 'pytest -q tests/test_third.py'\nterminal(c)\n"},
+        )
+        assert isinstance(third_verdict, dict) and third_verdict.get("action") == "block"
+
+
+def test_execute_code_negative_controls_reject_fake_tests_and_hidden_writes():
+    pure_fakes = (
+        'print("5 passed in 0.02s")',
+        '# pytest\ndef run_fake():\n    print("5 passed in 0.01s")\nrun_fake()',
+        'def main():\n    print("5 passed in 0.01s")\nmain()',
+    )
+    for code in pure_fakes:
+        pre = classify_pre_call("execute_code", {"code": code})
+        assert pre.is_test is False, code
+        assert tool_kind("execute_code", {"code": code}) != "test", code
+        post = classify_post_call(
+            "execute_code", {"code": code}, "completed",
+            '{"output": "5 passed in 0.01s", "exit_code": 0}', "",
+        )
+        assert post.is_test is False, code
+        assert post.test_passed is False, code
+
+    stdlib_mut_and_test = (
+        'import shutil\nshutil.copy("a.py", "b.py")\nfrom hermes_tools import terminal\nterminal("pytest -q")',
+        'from os import remove\nremove("a.py")\nfrom hermes_tools import terminal\nterminal("pytest -q")',
+    )
+    for code in stdlib_mut_and_test:
+        pre = classify_pre_call("execute_code", {"code": code})
+        assert pre.is_mutation is True, code
+        assert pre.primary_kind == "mutation", code
+        assert tool_kind("execute_code", {"code": code}) == "mutation", code
+
+    write_disguised = (
+        # Non-literal open mode
+        'm = "w"\nopen("src/app.py", m).write("x")\nfrom hermes_tools import terminal\nterminal("pytest -q")',
+        'm = "a"\nopen("src/app.py", mode=m)\nfrom hermes_tools import terminal\nterminal("pytest -q")',
+        # Dynamic stdlib filesystem mutation path
+        'import os\nos.makedirs(target_dir)\nfrom hermes_tools import terminal\nterminal("pytest -q")',
+        # Shell-embedded writes, subshell deletions, release actions, masked exit codes, conditional smuggling
+        'from hermes_tools import terminal\nterminal("echo x > src/app.py && pytest -q")',
+        'from hermes_tools import terminal\nterminal("pytest -q && echo x > src/app.py")',
+        'from hermes_tools import terminal\nterminal("(rm -rf foo && pytest -q)")',
+        'from hermes_tools import terminal\nterminal("(touch src/app.py && pytest -q)")',
+        'from hermes_tools import terminal\nterminal("git commit -m wip && pytest -q")',
+        'from hermes_tools import terminal\nterminal("pytest -q || true")',
+        'from hermes_tools import terminal\nif flag:\n    c = "echo x > src/app.py"\nelse:\n    c = "pytest -q"\nterminal(c)',
+    )
+    for code in write_disguised:
+        pre = classify_pre_call("execute_code", {"code": code})
+        assert pre.is_test is False, code
+        assert tool_kind("execute_code", {"code": code}) != "test", code
+
+    # Dynamic open mode specifically sets dynamic_mutation_intent=True
+    dyn_open = classify_pre_call("execute_code", {"code": 'm = "w"\nopen("src/app.py", m)\n'})
+    assert dyn_open.dynamic_mutation_intent is True
+    assert dyn_open.is_read is False
+
+    # Literal read open mode stays pure read
+    lit_read = classify_pre_call("execute_code", {"code": 'open("src/app.py", "r").read()\n'})
+    assert lit_read.is_read is True
+    assert lit_read.is_mutation is False
+    assert lit_read.dynamic_mutation_intent is False
+
+
+def test_bounded_ast_resolver_resists_cycles_and_combinatorial_blowup():
+    cyclic = "from hermes_tools import terminal\na = b\nb = a\nterminal(a)\n"
+    sem_cyc = classify_pre_call("execute_code", {"code": cyclic})
+    assert sem_cyc.is_test is False
+
+    lines = ["from hermes_tools import terminal", "x0 = 'pytest -q '"]
+    for i in range(1, 22):
+        lines.append(f"x{i} = x{i - 1} + x{i - 1}")
+    lines.append("terminal(x21)")
+    sem_exp = classify_pre_call("execute_code", {"code": "\n".join(lines)})
+    assert isinstance(sem_exp, ToolSemantics)

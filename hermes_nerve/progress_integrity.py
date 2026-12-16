@@ -634,8 +634,69 @@ def requested_paths(user_message: str, *, produced_only: bool = False) -> tuple[
     return tuple(seen[:32])
 
 
+def _strip_subshell_parens(command: str) -> str:
+    """Replace unquoted subshell grouping ``( ... )`` parens with spaces while preserving ``$(...)`` and quotes."""
+    if "(" not in command:
+        return command
+    out: list[str] = []
+    stack: list[bool] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    prev_non_space = ""
+    for ch in command:
+        if escaped:
+            out.append(ch)
+            escaped = False
+            if not ch.isspace():
+                prev_non_space = ch
+            continue
+        if ch == "\\" and not in_single:
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(ch)
+            prev_non_space = ch
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(ch)
+            prev_non_space = ch
+            continue
+        if in_single or in_double:
+            out.append(ch)
+            if not ch.isspace():
+                prev_non_space = ch
+            continue
+        if ch == "(":
+            prev_char = out[-1] if out else ""
+            is_subshell = (
+                prev_char in {"", " ", "\t", "\r", "\n", ";", "&", "|", "("}
+                and prev_non_space in {"", ";", "&", "|", "("}
+            )
+            stack.append(is_subshell)
+            out.append(" " if is_subshell else ch)
+            prev_non_space = "(" if is_subshell else ch
+            continue
+        if ch == ")":
+            is_subshell = stack.pop() if stack else False
+            out.append(" " if is_subshell else ch)
+            if not is_subshell:
+                prev_non_space = ch
+            continue
+        out.append(ch)
+        if not ch.isspace():
+            prev_non_space = ch
+    return "".join(out)
+
+
 def _shell_segments(command: str) -> list[str]:
     """Split command string into shell segments using shlex for proper quote and escape handling."""
+    # Unwrap unquoted subshell grouping `( ... )` before splitting so leading/trailing
+    # parens never mask mutations (`(rm -rf foo && pytest)`) or runner names (`(pytest -q)`).
+    command = _strip_subshell_parens(command)
     # Split actual shell separators, never separators embedded in quoted code.
     # Preserve drive-qualified path separators before POSIX shlex consumes them.
     # Never rewrite escaped whitespace, shell operators or quotes.
@@ -971,10 +1032,30 @@ def is_release_action(tool_name: str, args: dict[str, Any] | None = None) -> boo
 _STATIC_WRITE_HELPERS = frozenset({
     "write_file", "patch", "apply_patch", "edit_file", "replace_file", "create_file",
 })
-_PATH_WRITE_METHODS = frozenset({"write_text", "write_bytes", "touch", "unlink", "rename", "replace"})
+_PATH_WRITE_METHODS = frozenset({
+    "write_text", "write_bytes", "touch", "unlink", "rename", "replace", "mkdir", "rmdir",
+})
+_STDLIB_FS_MUTATION_MODULES = frozenset({"os", "shutil"})
+_STDLIB_FS_MUTATION_FUNCS = frozenset({
+    "remove", "unlink", "rmdir", "removedirs", "mkdir", "makedirs",
+    "rename", "renames", "replace", "copy", "copy2", "copyfile",
+    "copytree", "move", "rmtree", "truncate",
+})
+_TWO_ARG_DEST_FS_FUNCS = frozenset({
+    "rename", "renames", "replace", "copy", "copy2", "copyfile", "copytree", "move",
+})
+_SHELL_EXTRA_MUTATION_PREFIXES = (
+    "rm", "rmdir", "mkdir", "unlink", "shred", "truncate", "dd",
+)
 _READ_HELPERS = frozenset({"read_file", "read_text", "read_bytes", "read"})
 _SEARCH_HELPERS = frozenset({"search_files", "grep", "glob", "rglob", "find"})
-_SHELL_RUNNERS = frozenset({"run", "call", "check_call", "check_output", "system", "popen", "Popen"})
+_SHELL_RUNNERS = frozenset({
+    "terminal", "run", "call", "check_call", "check_output", "system", "popen", "Popen",
+})
+_AST_MAX_DEPTH = 8
+_AST_MAX_CANDIDATES = 16
+_AST_MAX_RESOLVED_CMDS = 24
+_AST_MAX_STRING_LEN = 4096
 
 
 def _call_name(node: ast.Call) -> str:
@@ -989,6 +1070,20 @@ def _call_name(node: ast.Call) -> str:
 def _literal_str(node: ast.AST | None) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
+    return None
+
+
+def _literal_int(node: ast.AST | None) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, int)
+        and not isinstance(node.operand.value, bool)
+    ):
+        return -node.operand.value
     return None
 
 
@@ -1008,6 +1103,15 @@ def _first_literal_path(node: ast.Call) -> str | None:
     return None
 
 
+def _second_literal_dest_path(node: ast.Call) -> str | None:
+    if len(node.args) > 1:
+        return _literal_str(node.args[1])
+    for kw in node.keywords:
+        if kw.arg in {"dst", "dest", "destination", "target"}:
+            return _literal_str(kw.value)
+    return None
+
+
 def _open_mode_writes(node: ast.Call) -> bool:
     mode = _literal_str(node.args[1]) if len(node.args) > 1 else None
     if mode is None:
@@ -1017,11 +1121,418 @@ def _open_mode_writes(node: ast.Call) -> bool:
     return bool(mode) and any(flag in mode for flag in ("w", "a", "x", "+"))
 
 
-def _joined_strings(node: ast.AST) -> str:
-    return " ".join(
-        str(child.value) for child in ast.walk(node)
-        if isinstance(child, ast.Constant) and isinstance(child.value, str)
-    )
+def _open_has_nonliteral_mode(node: ast.Call) -> bool:
+    if any(isinstance(arg, ast.Starred) for arg in node.args):
+        return True
+    if len(node.args) > 1 and _literal_str(node.args[1]) is None:
+        return True
+    for kw in node.keywords:
+        if kw.arg is None:
+            return True
+        if kw.arg == "mode" and _literal_str(kw.value) is None:
+            return True
+    return False
+
+
+def _shell_command_mutates(command: str) -> bool:
+    """True when any segment of ``command`` performs a write, deletion, or release action."""
+    if is_release_action("terminal", {"command": command}):
+        return True
+    for raw_seg in _shell_segments(command):
+        seg = _strip_command_prefix(raw_seg)
+        if _release_segment(seg):
+            return True
+        if any(seg == p.strip() or seg.startswith(p) for p in TERMINAL_MUTATION_PREFIXES):
+            return True
+        if any(seg == p or seg.startswith(p + " ") for p in _SHELL_EXTRA_MUTATION_PREFIXES):
+            return True
+        if ">" in seg and not any(op in seg for op in (">=", "2>", "&>")):
+            return True
+    return False
+
+
+_AstVal = str | tuple[Any, ...]
+
+
+def _dedup_vals(items: list[_AstVal], limit: int = _AST_MAX_CANDIDATES) -> tuple[_AstVal, ...]:
+    out: list[_AstVal] = []
+    for item in items:
+        if item not in out:
+            out.append(item)
+            if len(out) >= limit:
+                break
+    return tuple(out)
+
+
+def _bind_ast_target(target: ast.AST, value: _AstVal, bindings: dict[str, list[_AstVal]]) -> None:
+    if isinstance(target, ast.Name):
+        if target.id != "_":
+            bucket = bindings.setdefault(target.id, [])
+            if value not in bucket and len(bucket) < _AST_MAX_CANDIDATES:
+                bucket.append(value)
+        return
+    if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, tuple) and len(target.elts) == len(value):
+        for t_elt, v_elt in zip(target.elts, value):
+            if v_elt is not None:
+                _bind_ast_target(t_elt, v_elt, bindings)
+
+
+def _eval_ast_values(
+    node: ast.AST | None,
+    env: dict[str, tuple[_AstVal, ...]],
+    depth: int = 0,
+) -> tuple[_AstVal, ...]:
+    """Bounded, cycle-safe static evaluator for strings and nested tuple/list containers."""
+    if node is None or depth > _AST_MAX_DEPTH:
+        return ()
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return (node.value,) if len(node.value) <= _AST_MAX_STRING_LEN else ()
+    if isinstance(node, ast.Name):
+        return env.get(node.id, ())
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = [v for v in _eval_ast_values(node.left, env, depth + 1) if isinstance(v, str)]
+        if not left:
+            return ()
+        right = [v for v in _eval_ast_values(node.right, env, depth + 1) if isinstance(v, str)]
+        if not right:
+            return ()
+        joined: list[_AstVal] = []
+        for l_str in left:
+            for r_str in right:
+                if len(l_str) + len(r_str) <= _AST_MAX_STRING_LEN:
+                    joined.append(l_str + r_str)
+                if len(joined) >= _AST_MAX_CANDIDATES:
+                    return _dedup_vals(joined)
+        return _dedup_vals(joined)
+    if isinstance(node, ast.JoinedStr):
+        parts_list: list[list[str]] = []
+        has_known = False
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                if part.value.strip():
+                    has_known = True
+                parts_list.append([part.value])
+            elif isinstance(part, ast.FormattedValue):
+                resolved = [v for v in _eval_ast_values(part.value, env, depth + 1) if isinstance(v, str)]
+                if resolved:
+                    if any(s.strip() for s in resolved):
+                        has_known = True
+                    parts_list.append(resolved[:4])
+                else:
+                    parts_list.append([""])
+            else:
+                parts_list.append([""])
+        if not has_known:
+            return ()
+        acc = [""]
+        for choices in parts_list:
+            nxt: list[str] = []
+            for prefix in acc:
+                for piece in choices:
+                    if len(prefix) + len(piece) <= _AST_MAX_STRING_LEN:
+                        nxt.append(prefix + piece)
+                    if len(nxt) >= _AST_MAX_CANDIDATES:
+                        break
+                if len(nxt) >= _AST_MAX_CANDIDATES:
+                    break
+            acc = nxt or [""]
+        return _dedup_vals([s for s in acc if s.strip()])
+    if isinstance(node, (ast.Tuple, ast.List)):
+        if len(node.elts) > _AST_MAX_CANDIDATES:
+            return ()
+        elem_options: list[list[Any]] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                starred_seqs = [v for v in _eval_ast_values(elt.value, env, depth + 1) if isinstance(v, tuple)]
+                if starred_seqs:
+                    for item in starred_seqs[0]:
+                        elem_options.append([item])
+                else:
+                    elem_options.append([None])
+                continue
+            vals = _eval_ast_values(elt, env, depth + 1)
+            elem_options.append(list(vals[:4]) if vals else [None])
+        tuples: list[tuple[Any, ...]] = [()]
+        for opts in elem_options[:_AST_MAX_CANDIDATES]:
+            nxt_tuples: list[tuple[Any, ...]] = []
+            for base in tuples:
+                for opt in opts:
+                    nxt_tuples.append((*base, opt))
+                    if len(nxt_tuples) >= _AST_MAX_CANDIDATES:
+                        break
+                if len(nxt_tuples) >= _AST_MAX_CANDIDATES:
+                    break
+            tuples = nxt_tuples
+        return _dedup_vals(list(tuples))
+    if isinstance(node, ast.Subscript):
+        idx = _literal_int(node.slice)
+        if idx is None:
+            return ()
+        containers = _eval_ast_values(node.value, env, depth + 1)
+        extracted: list[_AstVal] = []
+        for cont in containers:
+            if isinstance(cont, tuple) and -len(cont) <= idx < len(cont):
+                item = cont[idx]
+                if item is not None:
+                    extracted.append(item)
+        return _dedup_vals(extracted)
+    if isinstance(node, (ast.ListComp, ast.GeneratorExp)) and len(node.generators) == 1:
+        gen = node.generators[0]
+        iter_vals = _eval_ast_values(gen.iter, env, depth + 1)
+        built: list[Any] = []
+        for cont in iter_vals:
+            if not isinstance(cont, tuple):
+                continue
+            for elem in cont[:_AST_MAX_CANDIDATES]:
+                if elem is None:
+                    continue
+                b: dict[str, list[_AstVal]] = {}
+                _bind_ast_target(gen.target, elem, b)
+                sub_env = {**env, **{k: tuple(vs) for k, vs in b.items()}}
+                elt_vals = _eval_ast_values(node.elt, sub_env, depth + 1)
+                built.append(elt_vals[0] if elt_vals else None)
+                if len(built) >= _AST_MAX_CANDIDATES:
+                    break
+        return (tuple(built),) if built else ()
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and not node.keywords:
+        if node.func.attr == "join" and len(node.args) == 1:
+            seps = [v for v in _eval_ast_values(node.func.value, env, depth + 1) if isinstance(v, str)]
+            seqs = [v for v in _eval_ast_values(node.args[0], env, depth + 1) if isinstance(v, tuple)]
+            joined_strs: list[_AstVal] = []
+            for sep in seps:
+                for seq in seqs:
+                    if seq and isinstance(seq[0], str):
+                        tokens = [p if isinstance(p, str) else "__dynamic_arg__" for p in seq]
+                        s = sep.join(tokens)
+                        if len(s) <= _AST_MAX_STRING_LEN:
+                            joined_strs.append(s)
+            return _dedup_vals(joined_strs)
+        if node.func.attr == "replace" and len(node.args) in (2, 3):
+            srcs = [v for v in _eval_ast_values(node.func.value, env, depth + 1) if isinstance(v, str)]
+            olds = [v for v in _eval_ast_values(node.args[0], env, depth + 1) if isinstance(v, str)]
+            news = [v for v in _eval_ast_values(node.args[1], env, depth + 1) if isinstance(v, str)]
+            cnt = _literal_int(node.args[2]) if len(node.args) == 3 else None
+            if len(node.args) == 3 and cnt is None:
+                return ()
+            replaced: list[_AstVal] = []
+            for src in srcs:
+                for old in olds:
+                    for new in news:
+                        res = src.replace(old, new) if cnt is None else src.replace(old, new, cnt)
+                        if len(res) <= _AST_MAX_STRING_LEN:
+                            replaced.append(res)
+            return _dedup_vals(replaced)
+    return ()
+
+
+def _val_to_command_strings(val: _AstVal) -> list[str]:
+    if isinstance(val, str):
+        return [val] if val.strip() else []
+    if isinstance(val, tuple) and val and isinstance(val[0], str):
+        parts: list[str] = []
+        for item in val:
+            if isinstance(item, str):
+                has_space = any(c.isspace() for c in item)
+                quoted = f'"{item}"' if has_space and not item.startswith(('"', "'")) else item
+                parts.append(quoted)
+            elif item is None:
+                parts.append("__dynamic_arg__")
+            else:
+                return []
+        joined = " ".join(parts).strip()
+        return [joined] if joined else []
+    return []
+
+
+def _runner_cmd_expr(call: ast.Call) -> ast.AST | None:
+    if call.args:
+        return call.args[0]
+    for kw in call.keywords:
+        if kw.arg in {"command", "cmd", "args"}:
+            return kw.value
+    return None
+
+
+def _resolve_shell_commands(tree: ast.Module) -> list[str]:
+    """Collect statically resolved command strings passed to ``_SHELL_RUNNERS`` across ``tree``."""
+    commands: list[str] = []
+
+    def _record_val(val: _AstVal) -> None:
+        for cmd in _val_to_command_strings(val):
+            if cmd not in commands and len(commands) < _AST_MAX_RESOLVED_CMDS:
+                commands.append(cmd)
+
+    def _record_expr(expr: ast.AST | None, cur_env: dict[str, tuple[_AstVal, ...]]) -> None:
+        if expr is None or len(commands) >= _AST_MAX_RESOLVED_CMDS:
+            return
+        for val in _eval_ast_values(expr, cur_env):
+            _record_val(val)
+
+    def _iter_elements(iter_expr: ast.AST, cur_env: dict[str, tuple[_AstVal, ...]]) -> list[_AstVal]:
+        elems: list[_AstVal] = []
+        for cont in _eval_ast_values(iter_expr, cur_env):
+            if isinstance(cont, tuple):
+                for item in cont:
+                    if item is not None and item not in elems and len(elems) < _AST_MAX_CANDIDATES:
+                        elems.append(item)
+        return elems
+
+    def _walk_expr(expr: ast.AST | None, cur_env: dict[str, tuple[_AstVal, ...]], depth: int = 0) -> None:
+        if expr is None or depth > _AST_MAX_DEPTH * 2 or len(commands) >= _AST_MAX_RESOLVED_CMDS:
+            return
+        if isinstance(expr, ast.Call):
+            cname = _call_name(expr)
+            if cname == "map" and len(expr.args) >= 2:
+                _walk_expr(expr.func, cur_env, depth + 1)
+                for extra_arg in expr.args[1:]:
+                    _walk_expr(extra_arg, cur_env, depth + 1)
+                for kw in expr.keywords:
+                    _walk_expr(kw.value, cur_env, depth + 1)
+                fn_arg = expr.args[0]
+                elems = _iter_elements(expr.args[1], cur_env)
+                if isinstance(fn_arg, ast.Lambda) and len(fn_arg.args.args) == 1:
+                    p_name = fn_arg.args.args[0].arg
+                    if elems:
+                        for elem in elems[:_AST_MAX_CANDIDATES]:
+                            sub_env = {**cur_env, p_name: (elem,)}
+                            _walk_expr(fn_arg.body, sub_env, depth + 1)
+                    else:
+                        _walk_expr(fn_arg.body, cur_env, depth + 1)
+                    return
+                runner_name = fn_arg.id if isinstance(fn_arg, ast.Name) else (
+                    fn_arg.attr if isinstance(fn_arg, ast.Attribute) else ""
+                )
+                if runner_name in _SHELL_RUNNERS:
+                    for elem in elems:
+                        _record_val(elem)
+                    return
+            if cname == "submit" and len(expr.args) >= 2:
+                fn_arg = expr.args[0]
+                runner_name = fn_arg.id if isinstance(fn_arg, ast.Name) else (
+                    fn_arg.attr if isinstance(fn_arg, ast.Attribute) else ""
+                )
+                if runner_name in _SHELL_RUNNERS:
+                    _record_expr(expr.args[1], cur_env)
+            if cname in _SHELL_RUNNERS:
+                _record_expr(_runner_cmd_expr(expr), cur_env)
+            for child in ast.iter_child_nodes(expr):
+                _walk_expr(child, cur_env, depth + 1)
+            return
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            envs = [cur_env]
+            for gen in expr.generators:
+                for e in envs:
+                    _walk_expr(gen.iter, e, depth + 1)
+                next_envs: list[dict[str, tuple[_AstVal, ...]]] = []
+                for e in envs:
+                    elems = _iter_elements(gen.iter, e)
+                    if elems:
+                        for elem in elems[:8]:
+                            b: dict[str, list[_AstVal]] = {}
+                            _bind_ast_target(gen.target, elem, b)
+                            next_envs.append({**e, **{k: tuple(vs) for k, vs in b.items()}})
+                            if len(next_envs) >= 8:
+                                break
+                    else:
+                        next_envs.append(e)
+                    if len(next_envs) >= 8:
+                        break
+                envs = next_envs or [cur_env]
+                for iff in gen.ifs:
+                    for e in envs:
+                        _walk_expr(iff, e, depth + 1)
+            for e in envs:
+                if isinstance(expr, ast.DictComp):
+                    _walk_expr(expr.key, e, depth + 1)
+                    _walk_expr(expr.value, e, depth + 1)
+                else:
+                    _walk_expr(expr.elt, e, depth + 1)
+            return
+        for child in ast.iter_child_nodes(expr):
+            _walk_expr(child, cur_env, depth + 1)
+
+    def _merge_bindings(
+        cur_env: dict[str, tuple[_AstVal, ...]], bindings: dict[str, list[_AstVal]]
+    ) -> None:
+        for k, new_vals in bindings.items():
+            existing = list(cur_env.get(k, ()))
+            cur_env[k] = _dedup_vals(existing + new_vals)
+
+    def _walk_stmts(stmts: list[ast.stmt], cur_env: dict[str, tuple[_AstVal, ...]], depth: int = 0) -> None:
+        if depth > _AST_MAX_DEPTH or len(commands) >= _AST_MAX_RESOLVED_CMDS:
+            return
+        for stmt in stmts:
+            if len(commands) >= _AST_MAX_RESOLVED_CMDS:
+                return
+            if isinstance(stmt, ast.Assign):
+                _walk_expr(stmt.value, cur_env, depth + 1)
+                vals = _eval_ast_values(stmt.value, cur_env)
+                if vals:
+                    b: dict[str, list[_AstVal]] = {}
+                    for target in stmt.targets:
+                        for val in vals:
+                            _bind_ast_target(target, val, b)
+                    _merge_bindings(cur_env, b)
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                _walk_expr(stmt.value, cur_env, depth + 1)
+                vals = _eval_ast_values(stmt.value, cur_env)
+                if vals:
+                    b = {}
+                    for val in vals:
+                        _bind_ast_target(stmt.target, val, b)
+                    _merge_bindings(cur_env, b)
+            elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
+                _walk_expr(stmt.value, cur_env, depth + 1)
+                synthetic = ast.BinOp(left=ast.Name(id=stmt.target.id, ctx=ast.Load()), op=ast.Add(), right=stmt.value)
+                vals = _eval_ast_values(synthetic, cur_env)
+                if vals:
+                    _merge_bindings(cur_env, {stmt.target.id: list(vals)})
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _walk_expr(stmt.iter, cur_env, depth + 1)
+                elems = _iter_elements(stmt.iter, cur_env)
+                loop_env = dict(cur_env)
+                if elems:
+                    b = {}
+                    for elem in elems:
+                        _bind_ast_target(stmt.target, elem, b)
+                    _merge_bindings(loop_env, b)
+                _walk_stmts(stmt.body, loop_env, depth + 1)
+                _walk_stmts(stmt.orelse, cur_env, depth + 1)
+                cur_env.update(loop_env)
+            elif isinstance(stmt, ast.If):
+                _walk_expr(stmt.test, cur_env, depth + 1)
+                body_env = dict(cur_env)
+                else_env = dict(cur_env)
+                _walk_stmts(stmt.body, body_env, depth + 1)
+                _walk_stmts(stmt.orelse, else_env, depth + 1)
+                for k in set(body_env) | set(else_env):
+                    cur_env[k] = _dedup_vals(list(cur_env.get(k, ())) + list(body_env.get(k, ())) + list(else_env.get(k, ())))
+            elif isinstance(stmt, ast.While):
+                _walk_expr(stmt.test, cur_env, depth + 1)
+                _walk_stmts(stmt.body, cur_env, depth + 1)
+                _walk_stmts(stmt.orelse, cur_env, depth + 1)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _walk_expr(item.context_expr, cur_env, depth + 1)
+                _walk_stmts(stmt.body, cur_env, depth + 1)
+            elif isinstance(stmt, ast.Try):
+                _walk_stmts(stmt.body, cur_env, depth + 1)
+                for handler in stmt.handlers:
+                    _walk_stmts(handler.body, cur_env, depth + 1)
+                _walk_stmts(stmt.orelse, cur_env, depth + 1)
+                _walk_stmts(stmt.finalbody, cur_env, depth + 1)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_env = dict(cur_env)
+                for arg in stmt.args.args:
+                    fn_env.pop(arg.arg, None)
+                _walk_stmts(stmt.body, fn_env, depth + 1)
+            else:
+                for child in ast.iter_child_nodes(stmt):
+                    if isinstance(child, ast.expr):
+                        _walk_expr(child, cur_env, depth + 1)
+
+    _walk_stmts(tree.body, {})
+    return commands
 
 
 def _execute_code_static(args: dict[str, Any] | None) -> ToolSemantics:
@@ -1031,17 +1542,46 @@ def _execute_code_static(args: dict[str, Any] | None) -> ToolSemantics:
         tree = ast.parse(code)
     except (SyntaxError, ValueError):
         return ToolSemantics(tool_name="execute_code")
-    is_mutation = is_test = is_read = is_search = dynamic = False
+    is_mutation = is_read = is_search = dynamic = False
+    saw_shell_test = saw_python_test_runner = shell_mutation = False
     paths: list[str] = []
+
+    fs_mod_aliases = set(_STDLIB_FS_MUTATION_MODULES)
+    imported_fs_funcs: set[str] = set()
+    test_mod_aliases = {"pytest", "unittest"}
+    imported_test_mains: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".", 1)[0]
+                if root_mod in _STDLIB_FS_MUTATION_MODULES:
+                    fs_mod_aliases.add(alias.asname or root_mod)
+                elif root_mod in {"pytest", "unittest"}:
+                    test_mod_aliases.add(alias.asname or root_mod)
+        elif isinstance(node, ast.ImportFrom):
+            root_mod = (node.module or "").split(".", 1)[0]
+            if root_mod in _STDLIB_FS_MUTATION_MODULES:
+                for alias in node.names:
+                    if alias.name in _STDLIB_FS_MUTATION_FUNCS:
+                        imported_fs_funcs.add(alias.asname or alias.name)
+            elif root_mod in {"pytest", "unittest"}:
+                for alias in node.names:
+                    if alias.name == "main":
+                        imported_test_mains.add(alias.asname or alias.name)
+
+    def _add_literal_path(value: str | None) -> None:
+        if value is None:
+            return
+        path = _normalize_path(value)
+        if path and path not in paths:
+            paths.append(path)
 
     def _note_path(value: str | None) -> None:
         nonlocal dynamic
         if value is None:
             dynamic = True
             return
-        path = _normalize_path(value)
-        if path and path not in paths:
-            paths.append(path)
+        _add_literal_path(value)
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -1049,33 +1589,81 @@ def _execute_code_static(args: dict[str, Any] | None) -> ToolSemantics:
         name = _call_name(node)
         if name == "getattr" and len(node.args) >= 2:
             attr = _literal_str(node.args[1])
-            if attr in _PATH_WRITE_METHODS or attr in _STATIC_WRITE_HELPERS:
+            if (
+                attr in _PATH_WRITE_METHODS
+                or attr in _STATIC_WRITE_HELPERS
+                or attr in _STDLIB_FS_MUTATION_FUNCS
+            ):
                 dynamic = True
             continue
+        is_stdlib_fs_call = (
+            (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in fs_mod_aliases
+                and name in _STDLIB_FS_MUTATION_FUNCS
+            )
+            or (
+                isinstance(node.func, ast.Name)
+                and (name in _STDLIB_FS_MUTATION_FUNCS or name in imported_fs_funcs)
+            )
+        )
         if name in _STATIC_WRITE_HELPERS:
             is_mutation = True
             _note_path(_first_literal_path(node))
-        elif name == "open" and _open_mode_writes(node):
+        elif name == "open":
+            if _open_mode_writes(node):
+                is_mutation = True
+                _note_path(_first_literal_path(node))
+            elif _open_has_nonliteral_mode(node):
+                dynamic = True
+                _add_literal_path(_first_literal_path(node))
+            else:
+                is_read = True
+        elif is_stdlib_fs_call:
             is_mutation = True
-            _note_path(_first_literal_path(node))
+            if name in _TWO_ARG_DEST_FS_FUNCS:
+                if name in {"rename", "renames", "replace", "move"}:
+                    _add_literal_path(_first_literal_path(node))
+                _note_path(_second_literal_dest_path(node))
+            else:
+                _note_path(_first_literal_path(node))
         elif name in _PATH_WRITE_METHODS and isinstance(node.func, ast.Attribute):
-            is_mutation = True
-            receiver = node.func.value
-            _note_path(_first_literal_path(receiver) if isinstance(receiver, ast.Call) else None)
-        elif name in _READ_HELPERS or (name == "open" and not _open_mode_writes(node)):
+            # Distinguish Path.replace(target) (1 arg) from str.replace(old, new[, count]) (>= 2 args).
+            if name == "replace" and (len(node.args) != 1 or node.keywords):
+                pass
+            else:
+                is_mutation = True
+                receiver = node.func.value
+                _note_path(_first_literal_path(receiver) if isinstance(receiver, ast.Call) else None)
+        elif name in _READ_HELPERS:
             is_read = True
         elif name in _SEARCH_HELPERS:
             is_search = True
-        if name in _SHELL_RUNNERS and tool_kind("terminal", {"command": _joined_strings(node)}) == "test":
-            is_test = True
-    if not is_mutation and not dynamic:
-        text = code.casefold()
-        if re.search(r"\b(?:pytest|unittest)\b", text) and re.search(r"\b(?:run|exec|system|popen)\w*\s*\(", text):
-            is_test = True
+
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "main"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in test_mod_aliases
+        ) or (isinstance(node.func, ast.Name) and node.func.id in imported_test_mains):
+            saw_python_test_runner = True
+
+    for cand in _resolve_shell_commands(tree):
+        if _shell_command_mutates(cand) or tool_kind("terminal", {"command": cand}) == "mutation":
+            shell_mutation = True
+        elif tool_kind("terminal", {"command": cand}) == "test" and not test_result_masked(cand):
+            saw_shell_test = True
+
+    is_test = (
+        (saw_shell_test or saw_python_test_runner)
+        and not dynamic
+        and not shell_mutation
+    )
     return ToolSemantics(
         is_mutation=is_mutation,
         is_test=is_test,
-        is_read=is_read and not is_mutation,
+        is_read=is_read and not is_mutation and not dynamic,
         is_search=is_search,
         dynamic_mutation_intent=dynamic and not is_mutation,
         mutated_paths=tuple(paths[:32]),
@@ -1150,7 +1738,7 @@ def classify_post_call(
     tool_name: str,
     args: dict[str, Any] | None,
     result: Any = "",
-    *,
+    *legacy_pos: Any,
     status: str = "",
     error_message: str = "",
     pre_digests: dict[str, str] | None = None,
@@ -1161,7 +1749,19 @@ def classify_post_call(
     ``pre_digests`` are the SHA-256 digests captured before the call for the
     candidate paths (Stage 1 ``mutated_paths`` plus ``requested``). A path earns
     mutation credit only when its digest changed on disk.
+
+    Also accepts the 4/5-positional ``(tool_name, args, status, result[, error_message])``
+    calling convention matching ``environment_failure``.
     """
+    if legacy_pos:
+        if len(legacy_pos) > 2:
+            raise TypeError(
+                f"classify_post_call() takes from 2 to 5 positional arguments but {3 + len(legacy_pos)} were given"
+            )
+        status = str(result or "")
+        result = legacy_pos[0]
+        if len(legacy_pos) == 2 and not error_message:
+            error_message = str(legacy_pos[1] or "")
     selected = str(tool_name or "").strip().lower().split(":")[-1]
     if selected != "execute_code":
         pre = classify_pre_call(tool_name, args)
@@ -1332,7 +1932,7 @@ _FAIL_WORD_RE = re.compile(
 
 def test_succeeded(status: str, result: Any = "", error_message: str = "") -> bool:
     normalized_status = str(status or "").strip().lower()
-    if normalized_status and normalized_status not in {"ok", "success", "passed", "pass", "none", ""}:
+    if normalized_status and normalized_status not in {"ok", "success", "completed", "passed", "pass", "none", ""}:
         return False
     if error_message and str(error_message).strip():
         return False
