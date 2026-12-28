@@ -67,6 +67,8 @@ from .progress_integrity import (
     is_release_action,
     mutation_is_relevant,
     mutation_paths,
+    report_only_review_message as progress_report_only_review,
+    review_test_execution_required as progress_review_test_required,
     update_output_evidence,
     requested_paths as progress_requested_paths,
     test_succeeded,
@@ -415,6 +417,7 @@ class TurnState:
     target_scope: TargetScope = field(default_factory=lambda: TargetScope(mode="OPEN"))
     immediate_stall_block: bool = False
     guard_phase: str = "OBSERVE"
+    report_only_review: bool = False
 
 
 class NervousSystem:
@@ -1139,13 +1142,19 @@ class NervousSystem:
         args: dict[str, Any] | None,
         target_scope: TargetScope,
         requested_paths: tuple[str, ...],
+        *,
+        strict_all_paths: bool = False,
     ) -> bool:
         """Evaluate mutation relevance strictly outside self._lock (authorization -> TargetScope)."""
         if _guard_kind(tool_name, args) != "mutation":
             return False
         paths = mutation_paths(tool_name, args)
         if not paths:
+            if strict_all_paths:
+                return False
             return not requested_paths and not target_scope.authorized_roots and target_scope.mode != "PINNED"
+        if strict_all_paths:
+            return self._scope_resolver.evaluate_all(paths, target_scope).relevant
         return self._scope_resolver.evaluate(paths, target_scope).relevant
 
     def start_turn(self, *, user_message: str, session_id: str = "", turn_id: str = "",
@@ -1188,23 +1197,38 @@ class NervousSystem:
         if policy.trusted and policy.session_id:
             effective_sid = policy.session_id
         if disposition == "trusted":
+            report_only = progress_report_only_review(intent_message)
             change_req = progress_change_required(intent_message)
-            verify_req = progress_verification_required(intent_message)
+            verify_req = (
+                progress_review_test_required(intent_message)
+                if report_only
+                else progress_verification_required(intent_message)
+            )
             raw_req_paths = progress_requested_paths(intent_message)
             authorized_wts = extract_worktree_targets(intent_message)
+            eff_pins = (
+                (policy.explicit_pinned_paths or raw_req_paths)
+                if (policy.trusted and report_only) or report_only
+                else (policy.explicit_pinned_paths if policy.trusted else ())
+            )
             target_scope = self._scope_resolver.resolve(
                 task_text=intent_message,
                 requested_paths=raw_req_paths,
                 change_required=change_req,
-                explicit_pinned_paths=policy.explicit_pinned_paths if policy.trusted else (),
+                explicit_pinned_paths=eff_pins,
                 authorized_roots=policy.authorized_roots if policy.trusted else (),
                 authorized_worktrees=authorized_wts,
                 trusted_task_intent=True,
             )
-            req_paths = raw_req_paths
-            req_outputs = progress_requested_paths(intent_message, produced_only=True)
+            req_paths = target_scope.pinned_paths if report_only else raw_req_paths
+            req_outputs = (
+                target_scope.pinned_paths
+                if report_only
+                else progress_requested_paths(intent_message, produced_only=True)
+            )
             goal_text_for_hash = intent_message
         elif policy.trusted:
+            report_only = policy.report_only_review
             change_req = policy.change_required
             verify_req = policy.verification_required
             goal_text_for_hash = policy.goal_source_text
@@ -1215,12 +1239,16 @@ class NervousSystem:
             else:
                 raw_req_paths = ()
                 authorized_wts = ()
-            force_advisory = policy.execution_posture == "authorized_worktree_apply" or policy.principal_kind == "peer_bridge"
+            force_advisory = (
+                not report_only
+                and (policy.execution_posture == "authorized_worktree_apply" or policy.principal_kind == "peer_bridge")
+            )
+            eff_pins = (policy.explicit_pinned_paths or raw_req_paths) if report_only else policy.explicit_pinned_paths
             target_scope = self._scope_resolver.resolve(
                 task_text=goal_text_for_hash,
                 requested_paths=raw_req_paths,
                 change_required=change_req,
-                explicit_pinned_paths=policy.explicit_pinned_paths,
+                explicit_pinned_paths=eff_pins,
                 authorized_roots=policy.authorized_roots,
                 authorized_worktrees=authorized_wts,
                 advisory=force_advisory,
@@ -1228,12 +1256,15 @@ class NervousSystem:
             req_paths = target_scope.pinned_paths if target_scope.mode == "PINNED" else ()
             if change_req and not assignment_id:
                 assignment_id = f"tp:{tid}"
-            if target_scope.mode == "PINNED" and goal_text_for_hash:
+            if report_only:
+                req_outputs = target_scope.pinned_paths
+            elif target_scope.mode == "PINNED" and goal_text_for_hash:
                 with host_attested_text():
                     req_outputs = progress_requested_paths(goal_text_for_hash, produced_only=True)
             else:
                 req_outputs = ()
         else:
+            report_only = policy.report_only_review
             change_req = policy.change_required
             verify_req = policy.verification_required
             goal_text_for_hash = classify_input
@@ -1244,12 +1275,14 @@ class NervousSystem:
                 task_text=policy.goal_source_text or classify_input,
                 requested_paths=raw_req_paths,
                 change_required=change_req,
+                explicit_pinned_paths=raw_req_paths if report_only else (),
                 authorized_worktrees=authorized_wts,
-                advisory=bool(is_bridge_receipt and not raw_req_paths),
+                advisory=bool(not report_only and is_bridge_receipt and not raw_req_paths),
             )
             req_paths = target_scope.pinned_paths if target_scope.mode == "PINNED" else ()
-            req_outputs = ()
-        immediate_block = self._guard_machine.uses_immediate_block(
+            req_outputs = target_scope.pinned_paths if report_only else ()
+        stall_change_req = change_req and not report_only
+        immediate_block = (not report_only) and self._guard_machine.uses_immediate_block(
             trusted_task_intent=(disposition == "trusted"),
             has_pinned_target=target_scope.has_pinned_target,
         )
@@ -1276,16 +1309,17 @@ class NervousSystem:
                 release_receipt_verified=policy.release_receipt_verified if policy.trusted else False,
                 target_scope=target_scope,
                 immediate_stall_block=immediate_block,
+                report_only_review=report_only,
             )
             first_assignment_turn = False
             if disposition == "trusted":
                 first_assignment_turn = task_intent not in self._assignment_progress
                 state.progress = self._assignment_progress.setdefault(task_intent, state.progress)
-                if (state.change_required and state.progress.tool_actions >= _PROGRESS_CHALLENGE_AFTER
+                if (stall_change_req and state.progress.tool_actions >= _PROGRESS_CHALLENGE_AFTER
                         and not state.progress.relevant_mutation_attempts):
                     self._activate_progress_stall_replan(state, tid)
             state.guard_phase = self._guard_machine.initial_phase(
-                change_required=state.change_required,
+                change_required=stall_change_req,
                 immediate_block=state.immediate_stall_block,
                 tool_actions=state.progress.tool_actions,
                 relevant_mutation_attempts=state.progress.relevant_mutation_attempts,
@@ -1295,13 +1329,16 @@ class NervousSystem:
                 self._session_turn[effective_sid] = tid
             self._metrics["turns_started"] += 1
         if first_assignment_turn and state.change_required:
-            self._initialize_preparation(task_intent, effective_sid, state.requested_paths)
+            self._initialize_preparation(
+                task_intent, effective_sid, state.requested_paths,
+                target_scope=state.target_scope, report_only_review=state.report_only_review,
+            )
         if disposition != "trusted":
             # Trusted assignments already persist progress per host record.
             self._inherit_ledger_progress(state, continuation=continuation)
             with self._lock:
                 state.guard_phase = self._guard_machine.initial_phase(
-                    change_required=state.change_required,
+                    change_required=(state.change_required and not state.report_only_review),
                     immediate_block=state.immediate_stall_block,
                     tool_actions=state.progress.tool_actions,
                     relevant_mutation_attempts=state.progress.relevant_mutation_attempts,
@@ -1400,7 +1437,13 @@ class NervousSystem:
         self._finish_turn(turn_id=turn_id, session_id=session_id, assistant_response="", outcome=selected)
 
     def _initialize_preparation(
-        self, task_intent: Any, session_id: str, requested_paths: tuple[str, ...],
+        self,
+        task_intent: Any,
+        session_id: str,
+        requested_paths: tuple[str, ...],
+        *,
+        target_scope: TargetScope | None = None,
+        report_only_review: bool = False,
     ) -> None:
         selection = getattr(task_intent, "proposal_selection", None)
         if selection is None:
@@ -1412,9 +1455,15 @@ class NervousSystem:
         try:
             limits = self.prerequisite_limits(selection.operations, selection.seconds)
             if limits is not None:
+                if target_scope is not None and (target_scope.authorized_roots or report_only_review):
+                    matcher = lambda tool, args: self._is_mutation_relevant(
+                        tool, args, target_scope, requested_paths, strict_all_paths=report_only_review
+                    )
+                else:
+                    matcher = lambda tool, args: mutation_is_relevant(tool, args, requested_paths)
                 start_preparation(
                     task_intent, session_id, *limits,
-                    output_matches=lambda tool, args: mutation_is_relevant(tool, args, requested_paths),
+                    output_matches=matcher,
                 )
         except Exception:
             self._log("prerequisite_initialization_failed", {"assignment_id": task_intent.assignment_id})
@@ -1460,6 +1509,7 @@ class NervousSystem:
         prereq_snap: dict[str, Any] | None = None,
         is_prerequisite_read: bool = False,
         verified_worktree_mutation: bool = False,
+        mutation_relevant_override: bool | None = None,
         active_control_source_override: str | None = None,
         outputs_satisfied_override: bool | None = None,
     ) -> dict[str, Any]:
@@ -1476,6 +1526,7 @@ class NervousSystem:
             trusted_intent=trusted,
             requested_paths=state.requested_paths,
             verified_worktree_mutation=verified_worktree_mutation,
+            mutation_relevant_override=mutation_relevant_override,
         )
         if outputs_satisfied_override is not None:
             outputs_satisfied = outputs_satisfied_override
@@ -2245,6 +2296,7 @@ class NervousSystem:
                         pending_snapshot = state.pending_worktree_snapshots.pop(f"fp:{action_fp}", None)
                 req_paths_for_wt = state.requested_paths
                 scope_for_obs = state.target_scope
+                report_only_obs = state.report_only_review
                 if _is_execute_code(tool_name) and raw_call_id:
                     pending_digest_map = state.pending_digests.pop(raw_call_id, None)
             raw_result_value = kwargs.get("result") if kwargs.get("result") is not None else result
@@ -2257,12 +2309,15 @@ class NervousSystem:
                     requested=req_paths_for_wt,
                 )
                 if exec_semantics.is_mutation:
+                    eval_fn = self._scope_resolver.evaluate_all if report_only_obs else self._scope_resolver.evaluate
                     exec_mut_relevant = bool(
                         exec_semantics.mutated_paths
-                        and self._scope_resolver.evaluate(exec_semantics.mutated_paths, scope_for_obs).relevant
+                        and eval_fn(exec_semantics.mutated_paths, scope_for_obs).relevant
                     )
             direct_mut_relevant = (
-                self._is_mutation_relevant(tool_name, args, scope_for_obs, req_paths_for_wt)
+                self._is_mutation_relevant(
+                    tool_name, args, scope_for_obs, req_paths_for_wt, strict_all_paths=report_only_obs
+                )
                 if exec_semantics is None and _guard_kind(tool_name, args) == "mutation"
                 else False
             )
@@ -2282,7 +2337,8 @@ class NervousSystem:
                 )
                 if worktree_transition is not None and worktree_transition.verified and scope_for_obs.authorized_roots:
                     full_wt_paths = [os.path.join(worktree_transition.toplevel, vp) for vp in worktree_transition.verified_paths]
-                    wt_scope_ok = self._scope_resolver.evaluate(full_wt_paths, scope_for_obs).relevant
+                    eval_fn = self._scope_resolver.evaluate_all if report_only_obs else self._scope_resolver.evaluate
+                    wt_scope_ok = eval_fn(full_wt_paths, scope_for_obs).relevant
             with self._lock:
                 is_prereq = (
                     bool(raw_call_id and raw_call_id in state.progress.admitted_prerequisite_calls)
@@ -2332,7 +2388,12 @@ class NervousSystem:
                             verification_disproved = True
                 elif kind == "mutation":
                     state.progress.mutation_attempts += 1
-                    if state.required_outputs and not is_failure and status.lower() in {"ok", "success", "passed"}:
+                    if (
+                        state.required_outputs
+                        and not is_failure
+                        and status.lower() in {"ok", "success", "passed"}
+                        and (not state.report_only_review or direct_mut_relevant)
+                    ):
                         update_output_evidence(state.progress.produced_outputs, state.required_outputs, tool_name, args)
                     if (state.task_intent_disposition != "trusted" or state.change_required) and direct_mut_relevant:
                         state.progress.relevant_mutation_attempts += 1
@@ -2399,7 +2460,7 @@ class NervousSystem:
                 stall_active = state.active_control is not None and state.active_control.source == "local-progress-stall"
                 transition = self._guard_machine.after_observation(
                     current_phase=state.guard_phase,  # type: ignore[arg-type]
-                    change_required=state.change_required,
+                    change_required=(state.change_required and not state.report_only_review),
                     immediate_block=state.immediate_stall_block,
                     tool_actions=state.progress.tool_actions,
                     relevant_mutation_attempts=state.progress.relevant_mutation_attempts,
@@ -2473,6 +2534,7 @@ class NervousSystem:
                     prereq_snap=prereq_snap,
                     is_prerequisite_read=is_prereq,
                     verified_worktree_mutation=verified_wt_mutation,
+                    mutation_relevant_override=(direct_mut_relevant if kind == "mutation" else None),
                 )
         if verified_wt_log_payload is not None:
             self._log("worktree_progress_verified", verified_wt_log_payload)
@@ -2669,6 +2731,7 @@ class NervousSystem:
             progress = state.active_control
             scope_for_pre = state.target_scope
             req_for_pre = state.requested_paths
+            report_only_pre = state.report_only_review
             eligible = (
                 progress is not None and progress.source == "local-progress-stall"
                 and progress.control in BLOCKING_CONTROLS and not state.finished
@@ -2730,19 +2793,68 @@ class NervousSystem:
                     return {"action": "block", "message": "Nerve prerequisite bookkeeping unavailable; no read dispatched."}
         prereq_snap = self._snapshot_prerequisite_capacity(state)
         pre_is_mutation = _guard_kind(tool_name, args) == "mutation"
+        pre_is_release = is_release_action(tool_name, args)
         pre_relevant_mutation = (
-            self._is_mutation_relevant(tool_name, args, scope_for_pre, req_for_pre)
+            self._is_mutation_relevant(
+                tool_name, args, scope_for_pre, req_for_pre, strict_all_paths=report_only_pre
+            )
             if pre_is_mutation
             else False
         )
         pre_exec_obj = classify_pre_call(tool_name, args) if _is_execute_code(tool_name) else None
+        pre_exec_eval_fn = self._scope_resolver.evaluate_all if report_only_pre else self._scope_resolver.evaluate
         pre_exec_static_relevant = (
             bool(pre_exec_obj and pre_exec_obj.is_mutation)
             and (
                 bool(pre_exec_obj.mutated_paths)
-                and self._scope_resolver.evaluate(pre_exec_obj.mutated_paths, scope_for_pre).relevant
+                and pre_exec_eval_fn(pre_exec_obj.mutated_paths, scope_for_pre).relevant
             )
         )
+        if report_only_pre:
+            unauthorized_report_mutation = (
+                pre_is_release
+                or (pre_is_mutation and not pre_relevant_mutation)
+                or (
+                    pre_exec_obj is not None
+                    and (
+                        pre_exec_obj.dynamic_mutation_intent
+                        or (pre_exec_obj.is_mutation and not pre_exec_static_relevant)
+                    )
+                )
+            )
+            if unauthorized_report_mutation:
+                with self._lock:
+                    self._metrics["progress_irrelevant_mutations"] += 1
+                    if raw_call_id:
+                        state.progress.progress_blocked_calls.append(raw_call_id)
+                    ro_receipt = self._try_build_receipt_locked(
+                        state,
+                        stage="pre_tool",
+                        tool_name=tool_name,
+                        args=args,
+                        tool_call_id=raw_call_id,
+                        action_fp=proposed_fp,
+                        guard_disposition="report_only_mutation_blocked",
+                        decision="block",
+                        outcome="blocked",
+                        prereq_snap=prereq_snap,
+                        mutation_relevant_override=False,
+                    )
+                self._log("report_only_mutation_blocked", {
+                    "turn_id": state.turn_id,
+                    "session_id": state.session_id,
+                    "tool_name": tool_name,
+                    "proposed_action_fingerprint": proposed_fp,
+                    "requested_paths": list(req_for_pre),
+                })
+                self._log_receipt(ro_receipt)
+                return {
+                    "action": "block",
+                    "message": (
+                        "Nerve report-only review guard denies mutating application, test, or unrelated paths. "
+                        "Only the authorized review report path may be written."
+                    ),
+                }
         verdict: dict[str, Any] | None = None
         control_log_payload: dict[str, Any] | None = None
         with self._lock:
@@ -3655,14 +3767,16 @@ class NervousSystem:
             req_paths = state.requested_paths
             req_outputs = state.required_outputs
             scope_for_comp = state.target_scope
+            report_only_comp = state.report_only_review
             receipt_verified = state.turn_provenance_trust == "trusted_host" and state.release_receipt_verified
         effective_changed_paths = list(dict.fromkeys([*changed_paths, *verified_wt_paths]))
         effective_present = changed_paths_present or bool(verified_wt_paths)
         trusted_output = state.task_intent_disposition == "trusted" and state.change_required
         coding_change = trusted_output or (state.change_required and (bool(kwargs.get("coding")) or effective_present))
         if effective_present:
-            if scope_for_comp.authorized_roots and effective_changed_paths:
-                relevant_persisted = self._scope_resolver.evaluate(effective_changed_paths, scope_for_comp).relevant
+            if (scope_for_comp.authorized_roots or report_only_comp) and effective_changed_paths:
+                comp_eval = self._scope_resolver.evaluate_all if report_only_comp else self._scope_resolver.evaluate
+                relevant_persisted = comp_eval(effective_changed_paths, scope_for_comp).relevant
             else:
                 relevant_persisted = changed_paths_relevant(effective_changed_paths, req_paths)
         else:
@@ -3892,6 +4006,7 @@ class NervousSystem:
                 "release_receipt_verified": state.release_receipt_verified,
                 "target_scope_mode": state.target_scope.mode,
                 "guard_phase": state.guard_phase,
+                "report_only_review": state.report_only_review,
                 "verification_required": state.verification_required,
                 "requested_paths": list(state.requested_paths),
                 "tool_actions": state.progress.tool_actions,

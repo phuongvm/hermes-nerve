@@ -73,6 +73,7 @@ class NormalizedTurnPolicy:
     task_id: str
     principal_kind: str = ""
     disposition: str = "missing"
+    report_only_review: bool = False
 
     @property
     def trusted(self) -> bool:
@@ -181,11 +182,16 @@ class TurnProvenanceAdapter:
                                         verification_required=False, goal_source_text="", **base)
         with _pi.host_attested_text():
             read_only = _pi.read_only_audit_message(text)
+            report_only = (not read_only) and _pi.report_only_review_message(text)
             change = (not read_only) and _pi.change_required(text)
-            verify = (not read_only) and _pi.verification_required(text)
+            verify = (
+                _pi.review_test_execution_required(text)
+                if report_only
+                else ((not read_only) and _pi.verification_required(text))
+            )
         posture: TurnPosture = "read_only_review" if read_only else ("mutable_task" if change else "open_turn")
         return NormalizedTurnPolicy(posture=posture, change_required=change, verification_required=verify,
-                                    goal_source_text=text, **base)
+                                    goal_source_text=text, report_only_review=report_only, **base)
 
     @staticmethod
     def _legacy(user_message: str, session_id: str, turn_id: str, task_id: str,
@@ -200,20 +206,25 @@ class TurnProvenanceAdapter:
             return NormalizedTurnPolicy(posture="exempt_cron_or_system", change_required=False,
                                         verification_required=False, goal_source_text="", **base)
         projected, is_bridge = _pi.bridge_projection(user_message)
+        report_only = _pi.report_only_review_message(user_message)
         change = _pi.change_required(user_message)
-        verify = _pi.verification_required(user_message)
+        verify = (
+            _pi.review_test_execution_required(user_message)
+            if report_only
+            else _pi.verification_required(user_message)
+        )
         if is_bridge:
             # Byte-0 peer header: only the header-block objective may arm work.
             posture: TurnPosture = "mutable_task" if change else "exempt_peer_reply"
             return NormalizedTurnPolicy(posture=posture, change_required=change, verification_required=verify,
                                         goal_source_text=projected if change else "", principal_kind="peer_bridge",
-                                        **base)
+                                        report_only_review=report_only, **base)
         if _pi.read_only_audit_message(user_message):
             return NormalizedTurnPolicy(posture="read_only_review", change_required=False,
                                         verification_required=False, goal_source_text=projected, **base)
         posture = "mutable_task" if change else "open_turn"
         return NormalizedTurnPolicy(posture=posture, change_required=change, verification_required=verify,
-                                    goal_source_text=projected, **base)
+                                    goal_source_text=projected, report_only_review=report_only, **base)
 
 
 _DEFAULT = TurnProvenanceAdapter()

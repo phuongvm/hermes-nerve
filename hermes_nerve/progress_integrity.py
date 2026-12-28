@@ -59,7 +59,9 @@ NEGATED_CHANGE_RE = re.compile(
     re.IGNORECASE,
 )
 VERIFY_REQUIRED_RE = re.compile(r"\b(?:test|tests|verify|verification|regression|check)\b", re.IGNORECASE)
-PATH_RE = re.compile(r"(?<![\w.-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,12})(?![\w.-])")
+PATH_RE = re.compile(
+    r"(?<![\w.-])((?:[A-Za-z]:[\\/])?[A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,12})(?![\w.-])"
+)
 
 # Harness-supplied instruction files (Paperclip agent instructions, wake payloads,
 # execution contracts) are not a task statement. Deriving "this turn must change
@@ -422,12 +424,18 @@ _REVIEW_NOUN_CHANGE_RE = re.compile(
 # Imperative mutation intent: the verb is the task, not a noun in prose.
 # "after the configuration update" (noun) must not match; "update the config" must.
 # "pre-edit baseline" (hyphen compound) and "billing/retry change against docs"
-# (noun + preposition) must not match.
+# (noun + preposition) must not match. "write only <report>" and Windows drive
+# targets ("create O:/.../findings.md") ARE imperative targets.
+_FINITE_VERB_AFTER_ONLY = (
+    "is|are|was|were|be|been|being|has|have|had|does|do|did|"
+    "will|would|should|could|may|might|must|can|happens?|occurs?|applies|affects?|matters?|exists?|remains?"
+)
 IMPERATIVE_CHANGE_RE = re.compile(
     rf"(?<![\w-]){_CHANGE_VERBS}\b"
-    r"\s+(?:(?:a|an|the|this|that|these|those)\s+)?"
+    r"\s+(?:only\s+(?!(?:" + _FINITE_VERB_AFTER_ONLY + r")\b))?"
+    r"(?:(?:a|an|the|this|that|these|those|my|your|our|its|their)\s+(?:own\s+)?)?"
     rf"(?!(?:{_NON_OBJECT_FOLLOWERS})\b)"
-    r"[a-z0-9_./-]{2,}",
+    r"(?:[a-z]:[\\/][a-z0-9_./\\-]+|[a-z0-9_./\\-]{2,})",
     re.IGNORECASE,
 )
 
@@ -461,7 +469,7 @@ _HYPOTHETICAL_CHANGE_RE = re.compile(
 
 
 def _is_quoted_path_token(raw: str) -> bool:
-    candidate = raw.replace("\\", "/")
+    candidate = raw.strip().replace("\\", "/")
     if candidate.startswith("/"):
         candidate = candidate.lstrip("/")
     elif len(candidate) > 2 and candidate[1] == ":" and candidate[2] == "/":
@@ -469,17 +477,25 @@ def _is_quoted_path_token(raw: str) -> bool:
     return bool(PATH_RE.fullmatch(candidate))
 
 
+def _unquote_preserving_path_tokens(text: str) -> str:
+    if "[important: background process " in text.casefold():
+        return text
+    text = re.sub(r"```[\s\S]*?```", " ", text)
+    return re.sub(
+        r'`[^`\r\n]+`|"[^"]*"|(?<!\w)\'[^\']*\'(?!\w)',
+        lambda match: match.group()[1:-1].strip().replace("\\", "/")
+        if _is_quoted_path_token(match.group()[1:-1])
+        else " ",
+        text,
+    )
+
+
 def _unquoted_intent(text: str) -> str:
     """Quoted examples are data; quoted filenames need no intent verbs."""
     # Preserve the exact-envelope legacy policy for runtime receipts.
     if "[important: background process " in text.casefold():
         return text
-    text = re.sub(r"```[\s\S]*?```", " ", text)
-    text = re.sub(
-        r'`[^`\r\n]+`|"[^"]*"|(?<!\w)\'[^\']*\'(?!\w)',
-        lambda match: match.group()[1:-1] if _is_quoted_path_token(match.group()[1:-1]) else " ",
-        text,
-    )
+    text = _unquote_preserving_path_tokens(text)
     text = re.sub(r"(?i)\b(?:only\s+)?permitted\s+(?:write|edit|patch|change)s?\b", " ", text)
     # A line-initial metadata label is a noun, not "change the slug".
     return re.sub(r"(?im)^\s*change\s+slug\b[^.\n]*", " ", text)
@@ -570,6 +586,156 @@ def looks_like_api_field(path: str) -> bool:
 
 
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp"})
+_REPORT_EXTENSIONS = frozenset({".md", ".markdown", ".txt", ".rst", ".json", ".sarif", ".html"})
+_REPORT_DIR_SEGMENTS = frozenset({"reviews", "review", "audits", "audit", "reports"})
+_NON_REVIEW_SPEC_FILENAMES = frozenset({
+    "proposal.md", "design.md", "tasks.md", "spec.md", "specification.md",
+    "readme.md", "changelog.md", "agents.md", "claude.md", "soul.md", "skill.md",
+})
+_REPORT_STEM_RE = re.compile(
+    r"(?:^|[-_.])(?:findings|review|reviews|audit|audits|qa|verdict|report|reports)(?:$|[-_.]|v\d+\b)",
+    re.IGNORECASE,
+)
+_PERMITTED_OUTPUT_CLAUSE_RE = re.compile(
+    r"\b(?:only\s+)?permitted\s+(?:write|edit|patch|change)s?\b"
+    r"|\b(?:report|output|findings|deliverable)\s+(?:path|file|target|location)\b",
+    re.IGNORECASE,
+)
+_CODE_IMPLEMENTATION_VERB_RE = re.compile(
+    r"\b(?:fix|implement|repair|refactor)\b",
+    re.IGNORECASE,
+)
+_REPORT_REFERENT_RE = re.compile(
+    r"\b(?:report|findings|review|audit|verdict|there)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_BASE_SPLIT_RE = re.compile(
+    r"[;!?\n]|\b(?:then|but|instead)\b"
+    r"|,\s*(?=(?:and\s+)?(?:read|inspect|verify|check|run|execute|" + _CHANGE_WORDS + r")\b)",
+    re.IGNORECASE,
+)
+_UNQUOTED_AND_VERB_SPLIT_RE = re.compile(
+    r"\band\s+(?=(?:then\s+|only\s+)?(?:read|inspect|verify|check|run|execute|" + _CHANGE_WORDS + r")\b)",
+    re.IGNORECASE,
+)
+
+
+def _split_path_clauses(text: str) -> list[str]:
+    """Split clauses for target extraction without tearing quoted strings or negated coordinations."""
+    out: list[str] = []
+    for raw_clause in _CLAUSE_BASE_SPLIT_RE.split(text):
+        has_quotes = any(q in raw_clause for q in ('"', "'", "`"))
+        if (
+            not has_quotes
+            and not NEGATED_CHANGE_RE.search(raw_clause)
+            and not _NEGATED_CHANGE_RE.search(raw_clause)
+        ):
+            out.extend(_UNQUOTED_AND_VERB_SPLIT_RE.split(raw_clause))
+        else:
+            out.append(raw_clause)
+    return out
+
+
+def _worktree_relative_tail(norm: str) -> str:
+    parts = PurePosixPath(norm).parts
+    for idx, part in enumerate(parts):
+        if part.casefold() == ".worktrees" and idx + 2 < len(parts) and parts[idx + 1]:
+            return "/".join(parts[idx + 2 :])
+    return norm
+
+
+def is_review_report_path(path: str) -> bool:
+    """True for review/audit/QA report deliverables, never code or planning specs."""
+    norm = _normalize_path(path)
+    if not norm or is_harness_path(norm) or looks_like_api_field(norm):
+        return False
+    tail = _worktree_relative_tail(norm)
+    if _looks_like_scratch(tail):
+        return False
+    pure = PurePosixPath(tail.casefold())
+    if pure.suffix not in _REPORT_EXTENSIONS or pure.name in _NON_REVIEW_SPEC_FILENAMES:
+        return False
+    dir_parts = {part for part in pure.parts[:-1] if part and not part.endswith(":")}
+    if dir_parts & _REPORT_DIR_SEGMENTS:
+        return True
+    return bool(_REPORT_STEM_RE.search(pure.stem))
+
+
+def review_test_execution_required(user_message: str) -> bool:
+    """True only when a review/QA prompt explicitly commands running a test suite."""
+    msg = _extract_task_message(user_message).strip()
+    if not msg or SYSTEM_DELIVERY_RE.search(msg) or harness_instructions_message(msg):
+        return False
+    unquoted = _unquoted_intent(msg)
+    unquoted = re.sub(r"(?<=\w)\.(?=\s|$)", ";", unquoted)
+    for clause in _split_path_clauses(unquoted):
+        piece = NEGATED_CHANGE_RE.sub(" ", clause).strip()
+        if not piece or "?" in piece:
+            continue
+        if re.search(r"\b(?:may|can|could|might|optional(?:ly)?|if\s+needed)\b", piece, re.IGNORECASE):
+            continue
+        if re.search(
+            r"\b(?:run|execute)\s+(?:[a-z0-9_./\\-]+\s+){0,3}?"
+            r"(?:pytest|unittest|vitest|jest|cargo\s+test|go\s+test|npm\s+test|pnpm\s+test|yarn\s+test|"
+            r"test\s+suite|(?:verification\s+|regression\s+|unit\s+)?tests)\b",
+            piece,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
+
+
+def report_only_review_message(user_message: str) -> bool:
+    """True when an explicit read-only review/QA assignment authorizes writing only review report(s).
+
+    Unlike a pure ``read_only_audit_message`` (which allows zero mutations), a
+    ``report_only_review_message`` still requires its pinned review report deliverable
+    at completion while exempting read/search/test inspection from the coding stall
+    timer and fencing pre-tool mutations strictly to the authorized report path(s).
+    """
+    raw_input = str(user_message or "").strip()
+    if not raw_input or INTAKE_INVOCATION_RE.search(raw_input):
+        return False
+    raw_msg = _extract_task_message(user_message).strip()
+    if not raw_msg or INTAKE_INVOCATION_RE.search(raw_msg) or SYSTEM_DELIVERY_RE.search(raw_msg):
+        return False
+    if harness_instructions_message(raw_msg):
+        return False
+    if not change_required(user_message):
+        return False
+    pre_unquoted = _unquote_preserving_path_tokens(raw_msg)
+    folded = pre_unquoted.casefold()
+    has_read_only_boundary = (
+        any(marker in folded for marker in READ_ONLY_MARKERS)
+        or bool(_PERMITTED_OUTPUT_CLAUSE_RE.search(pre_unquoted))
+        or bool(re.search(r"\b(?:write|create|generate)\s+only\b", folded))
+    )
+    if not has_read_only_boundary:
+        return False
+    targets = requested_paths(user_message)
+    if not targets or not all(is_review_report_path(target) for target in targets):
+        return False
+    cleaned = _unquoted_intent(raw_msg)
+    cleaned = re.sub(r"(?<=\w)\.(?=\s|$)", ";", cleaned)
+    edit_clauses = [clause for clause in _split_path_clauses(cleaned) if change_required(clause)]
+    if not edit_clauses:
+        return False
+    for clause in edit_clauses:
+        stripped = _NOUN_CHANGE_RE.sub(
+            " ",
+            _HYPHEN_COMPOUND_CHANGE_RE.sub(" ", NEGATED_CHANGE_RE.sub(" ", clause)),
+        )
+        if _CODE_IMPLEMENTATION_VERB_RE.search(stripped):
+            return False
+        clause_paths = [_normalize_path(m.group(1)) for m in PATH_RE.finditer(clause)]
+        clause_paths = [p for p in clause_paths if p and not re.fullmatch(r"v?\d+(?:\.\d+)+", p, re.IGNORECASE)]
+        if clause_paths:
+            if not all(is_review_report_path(p) for p in clause_paths):
+                return False
+        elif not _REPORT_REFERENT_RE.search(clause):
+            return False
+    return True
+
 
 def requested_paths(user_message: str, *, produced_only: bool = False) -> tuple[str, ...]:
     cleaned = _strip_skill_wrapper(user_message)
@@ -589,19 +755,42 @@ def requested_paths(user_message: str, *, produced_only: bool = False) -> tuple[
     cleaned = re.sub(r"@?url:[^\s]+", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"@?file:[^\s]+", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"https?://[^\s`]+", "", cleaned, flags=re.IGNORECASE)
+    # Preserve explicit permitted-output path declarations ("Only permitted write: <path>")
+    # before _unquoted_intent strips the noun phrase so change_required stays False on bare labels.
+    pre_clauses_text = re.sub(r"(?<=\w)\.(?=\s|$)", ";", _unquote_preserving_path_tokens(cleaned))
+    pre_clauses = _split_path_clauses(pre_clauses_text)
     # Sentence punctuation is not part of a filename. Keep dots inside
     # extensions, relative paths and dotted directory names intact.
     cleaned = _unquoted_intent(cleaned)
     cleaned = re.sub(r"(?<=\w)\.(?=\s|$)", ";", cleaned)
-    clauses = re.split(r"[;!?\n]|\b(?:then|but|instead)\b|,\s*(?=(?:and\s+)?(?:read|inspect|verify|check|" + _CHANGE_WORDS + r")\b)", cleaned, flags=re.I)
+    clauses = _split_path_clauses(cleaned)
+    permitted_flags = [
+        idx < len(pre_clauses) and bool(_PERMITTED_OUTPUT_CLAUSE_RE.search(pre_clauses[idx]))
+        for idx in range(len(clauses))
+    ]
     if produced_only:
-        clauses = [clause for clause in clauses if re.search(r"\b(?:create|write|generate)\b", NEGATED_CHANGE_RE.sub(" ", clause), re.I)]
+        clauses = [
+            clause
+            for idx, clause in enumerate(clauses)
+            if permitted_flags[idx]
+            or re.search(r"\b(?:create|write|generate)\b", NEGATED_CHANGE_RE.sub(" ", clause), re.I)
+        ]
+        permitted_flags = [True] * len(clauses)
         cleaned = " ".join(clauses)
-    if CHANGE_REQUIRED_RE.search(cleaned):
-        edits = [clause for clause in clauses if change_required(clause)]
+    if CHANGE_REQUIRED_RE.search(cleaned) or any(permitted_flags):
+        edits = [
+            clause
+            for idx, clause in enumerate(clauses)
+            if change_required(clause) or permitted_flags[idx]
+        ]
         # A continuation can name an earlier document AND request later work
         # without naming its files. Keep the mutation guard, not a stale path lock.
-        if continuation and not produced_only and any(not PATH_RE.search(clause) for clause in edits):
+        if (
+            continuation
+            and not produced_only
+            and not any(permitted_flags)
+            and any(not PATH_RE.search(clause) for clause in edits)
+        ):
             return ()
         cleaned = " ".join(edits)
     for match in PATH_RE.finditer(cleaned):
@@ -2236,6 +2425,50 @@ def mutation_paths(tool_name: str, args: dict[str, Any] | None = None) -> tuple[
     return tuple(paths[:32])
 
 
+def _patch_surviving_destinations(patch_text: str) -> tuple[str, ...]:
+    """Extract non-deleted destination paths from V4A or unified-diff patches.
+
+    Never credits ``*** Delete File:``, ``+++ /dev/null``, or the source side
+    of a rename/move.
+    """
+    dests: list[str] = []
+    v4a_header_re = re.compile(r"^\*\*\*\s+(Add|Update|Delete)\s+File:\s*(.+?)\s*$")
+    v4a_move_re = re.compile(r"^\*\*\*\s+Move\s+to:\s*(.+?)\s*$")
+    saw_v4a = False
+    lines = patch_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        m_hdr = v4a_header_re.match(lines[idx])
+        if not m_hdr:
+            idx += 1
+            continue
+        saw_v4a = True
+        op, raw_path = m_hdr.group(1), m_hdr.group(2)
+        idx += 1
+        if op == "Delete":
+            continue
+        if op == "Update" and idx < len(lines):
+            m_move = v4a_move_re.match(lines[idx])
+            if m_move:
+                moved = _normalize_path(m_move.group(1))
+                if moved and moved not in dests:
+                    dests.append(moved)
+                idx += 1
+                continue
+        norm = _normalize_path(raw_path)
+        if norm and norm not in dests:
+            dests.append(norm)
+    if saw_v4a:
+        return tuple(dests[:32])
+    for raw in re.findall(r"(?m)^\+\+\+\s+(?:b/)?([^\s]+)", patch_text):
+        if raw == "/dev/null":
+            continue
+        norm = _normalize_path(raw)
+        if norm and norm not in dests:
+            dests.append(norm)
+    return tuple(dests[:32])
+
+
 def update_output_evidence(produced: set[str], required: tuple[str, ...], tool_name: str, args: dict[str, Any]) -> None:
     """Fold a successful mutation into the latest evidence for named deliverables.
 
@@ -2247,14 +2480,22 @@ def update_output_evidence(produced: set[str], required: tuple[str, ...], tool_n
         return
     touched = mutation_paths(tool_name, args)
     produced.difference_update(target for target in required if not touched or changed_paths_relevant(touched, (target,)))
+    dests: tuple[str, ...] = ()
     if name in {"move_file", "rename_file"}:
         dest = args.get("destination") or args.get("dest")
-    elif name in {"write_file", "create_file", "edit_file", "replace_file", "fs_write", "fs_replace", "write", "edit", "patch", "patch_file"} and not args.get("patch"):
+        if isinstance(dest, str) and dest.strip():
+            dests = (dest,)
+    elif name in {"patch", "patch_file", "apply_patch"} and isinstance(args.get("patch"), str):
+        dests = _patch_surviving_destinations(args["patch"])
+    elif name in {
+        "write_file", "create_file", "edit_file", "replace_file",
+        "fs_write", "fs_replace", "write", "edit", "patch", "patch_file",
+    } and not args.get("patch"):
         dest = args.get("path") or args.get("file_path") or args.get("file")
-    else:
-        return
-    if isinstance(dest, str):
-        produced.update(target for target in required if changed_paths_relevant([dest], (target,)))
+        if isinstance(dest, str) and dest.strip():
+            dests = (dest,)
+    if dests:
+        produced.update(target for target in required if changed_paths_relevant(list(dests), (target,)))
 
 
 def mutation_is_relevant(tool_name: str, args: dict[str, Any] | None, requested: tuple[str, ...]) -> bool:
@@ -2350,19 +2591,26 @@ def _normalize_path(value: str) -> str:
 
 
 def _same_or_related(path: str, target: str) -> bool:
-    a = path.casefold().rstrip("/")
-    b = target.casefold().rstrip("/")
+    a = _normalize_path(path).casefold().rstrip("/")
+    b = _normalize_path(target).casefold().rstrip("/")
+    if not a or not b:
+        return False
     if a == b:
         return True
-    # Suffix matches are only trusted when the longer path is absolute (e.g. a
-    # sandbox prefix). A relative decoy such as "evil/app/calc.py" must not
-    # count as work on "app/calc.py".
-    def _is_abs(p: str) -> bool:
-        return p.startswith("/") or (len(p) > 2 and p[1] == ":" and p[2] in ("/", "\\"))
+    # Suffix matches are only trusted when the longer path is absolute (POSIX "/"
+    # or Windows "X:/") or explicitly anchored at a linked ".worktrees/<slug>/"
+    # root. A relative decoy such as "evil/app/calc.py" must never match "app/calc.py".
+    def _is_trusted_anchor(longer: str, shorter: str) -> bool:
+        if longer.startswith("/") or (len(longer) > 2 and longer[1] == ":" and longer[2] == "/"):
+            return True
+        if longer.startswith(".worktrees/"):
+            parts = longer.split("/", 2)
+            return len(parts) == 3 and bool(parts[1]) and parts[2] == shorter
+        return False
     if a.endswith("/" + b):
-        return _is_abs(a)
+        return _is_trusted_anchor(a, b)
     if b.endswith("/" + a):
-        return _is_abs(b)
+        return _is_trusted_anchor(b, a)
     return False
 
 

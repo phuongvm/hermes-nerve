@@ -111,9 +111,22 @@ def _repo_identity(directory: str) -> tuple[str, bool] | None:
     return top, git_dir != common
 
 
+def _worktree_anchor(canonical: str) -> str:
+    """Return the ``.../.worktrees/<slug>`` prefix of ``canonical`` if present, else ``""``."""
+    p = Path(canonical)
+    parts = p.parts
+    for idx, part in enumerate(parts):
+        if part.casefold() == ".worktrees" and idx + 1 < len(parts) and parts[idx + 1]:
+            return str(Path(*parts[: idx + 2]))
+    return ""
+
+
 def _is_linked_root(root: str) -> bool:
-    parts = {part.casefold() for part in Path(root).parts}
-    if ".worktrees" in parts:
+    wt_anchor = _worktree_anchor(root)
+    if wt_anchor:
+        if os.path.isdir(wt_anchor):
+            identity = _repo_identity(wt_anchor)
+            return bool(identity and identity[1])
         return True
     identity = _repo_identity(root)
     return bool(identity and identity[1])
@@ -182,25 +195,70 @@ class TargetScopeResolver:
             first_reject = first_reject or verdict
         return first_reject or ScopeVerdict(False, "no_path" if not seen_any else "not_relevant")
 
+    def evaluate_all(self, paths: Iterable[str], scope: TargetScope, *, cwd: str | None = None) -> ScopeVerdict:
+        """Relevant iff at least one path is present AND every path is authorized and in scope."""
+        roots = tuple(_canonical(root) for root in scope.authorized_roots)
+        protected = _protected_primaries()
+        last_ok: ScopeVerdict | None = None
+        for raw in paths:
+            norm = _normalize_path(raw)
+            if not norm:
+                continue
+            verdict = self._evaluate_one(norm, scope, roots, protected, cwd)
+            if not verdict.relevant:
+                return verdict
+            last_ok = verdict
+        return last_ok or ScopeVerdict(False, "no_path")
+
+    @staticmethod
+    def _effective_cwd(norm: str, roots: tuple[str, ...], scope: TargetScope, cwd: str | None) -> str | None:
+        if cwd is not None or not roots:
+            return cwd
+        if os.path.isabs(norm) or re.match(r"^[A-Za-z]:[\\/]", norm):
+            return cwd
+        if scope.require_linked_worktree:
+            for root in roots:
+                if _is_linked_root(root):
+                    return root
+        return roots[0]
+
     def _evaluate_one(self, norm: str, scope: TargetScope, roots: tuple[str, ...],
                       protected: tuple[str, ...], cwd: str | None) -> ScopeVerdict:
-        if self._scratch(norm):
+        eff_cwd = self._effective_cwd(norm, roots, scope, cwd)
+        canonical = _canonical(norm, eff_cwd)
+        matched_roots = tuple(root for root in roots if _contained(canonical, root))
+        if matched_roots:
+            for root in matched_roots:
+                rel_inside_root = os.path.relpath(canonical, root).replace("\\", "/")
+                if self._scratch(rel_inside_root):
+                    return ScopeVerdict(False, "scratch", norm)
+        elif self._scratch(norm):
             return ScopeVerdict(False, "scratch", norm)
-        canonical = _canonical(norm, cwd)
-        if roots and not any(_contained(canonical, root) for root in roots):
+        if roots and not matched_roots:
             return ScopeVerdict(False, "outside_authorized_roots", norm)
         if any(_contained(canonical, primary) for primary in protected):
             return ScopeVerdict(False, "primary_checkout", norm)
         if scope.require_linked_worktree:
-            identity = _repo_identity(os.path.dirname(canonical))
-            if identity is None or not identity[1]:
-                return ScopeVerdict(False, "primary_checkout", norm)
+            wt_anchor = _worktree_anchor(canonical)
+            if wt_anchor and not os.path.isdir(wt_anchor):
+                # Synthetic/uncreated .worktrees/<slug> fixture: never walk above <slug>
+                # into an enclosing primary workspace checkout on the host machine.
+                pass
+            else:
+                identity = _repo_identity(os.path.dirname(canonical))
+                if identity is None or not identity[1]:
+                    return ScopeVerdict(False, "primary_checkout", norm)
         if scope.mode == "PINNED":
-            candidates = [norm]
+            candidates = [norm, canonical.replace("\\", "/")]
             for root in roots:
                 if _contained(canonical, root):
                     candidates.append(os.path.relpath(canonical, root).replace("\\", "/"))
-            if any(_same_or_related(c, pin) for c in candidates for pin in scope.pinned_paths):
+            pin_variants: list[str] = []
+            for pin in scope.pinned_paths:
+                pin_variants.append(pin)
+                if os.path.isabs(pin) or re.match(r"^[A-Za-z]:[\\/]", pin):
+                    pin_variants.append(_canonical(pin).replace("\\", "/"))
+            if any(_same_or_related(c, pin) for c in candidates for pin in pin_variants):
                 return ScopeVerdict(True, "pinned_match", norm)
             return ScopeVerdict(False, "not_pinned", norm)
         reason = "advisory_workspace_mutation" if scope.mode == "ADVISORY" else "open_workspace_mutation"

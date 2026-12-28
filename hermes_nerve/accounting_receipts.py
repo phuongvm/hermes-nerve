@@ -103,6 +103,7 @@ def classify_operation_category(
     trusted_intent: bool,
     requested_paths: tuple[str, ...],
     verified_worktree_mutation: bool = False,
+    mutation_relevant_override: bool | None = None,
 ) -> str:
     if stage == "completion_gate":
         return "completion_check"
@@ -115,7 +116,10 @@ def classify_operation_category(
         # Release verbs only move existing work; credit comes from disk-verified transitions.
         return "read_or_inspect"
     if kind == "mutation":
-        relevant = (not trusted_intent or change_required) and mutation_is_relevant(tool_name, args, requested_paths)
+        if mutation_relevant_override is not None:
+            relevant = (not trusted_intent or change_required) and bool(mutation_relevant_override)
+        else:
+            relevant = (not trusted_intent or change_required) and mutation_is_relevant(tool_name, args, requested_paths)
         return "relevant_mutation" if relevant else "unrelated_mutation"
     if kind == "test":
         return "verification_test"
