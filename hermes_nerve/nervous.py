@@ -64,6 +64,7 @@ from .progress_integrity import (
     file_digests,
     host_attested_text,
     is_boot_or_skill_overhead,
+    is_hermes_self_management_mutation,
     is_release_action,
     mutation_is_relevant,
     mutation_paths,
@@ -1136,6 +1137,13 @@ class NervousSystem:
                 return tp_sid
         return sid
 
+    @staticmethod
+    def _record_verified_paths_locked(state: TurnState, paths: Any) -> None:
+        for vp in paths:
+            if len(state.progress.verified_worktree_paths) >= MAX_VERIFIED_WORKTREE_PATHS:
+                break
+            state.progress.verified_worktree_paths.add(vp)
+
     def _is_mutation_relevant(
         self,
         tool_name: str,
@@ -1153,9 +1161,10 @@ class NervousSystem:
             if strict_all_paths:
                 return False
             return not requested_paths and not target_scope.authorized_roots and target_scope.mode != "PINNED"
+        allow_home = is_hermes_self_management_mutation(tool_name, args)
         if strict_all_paths:
-            return self._scope_resolver.evaluate_all(paths, target_scope).relevant
-        return self._scope_resolver.evaluate(paths, target_scope).relevant
+            return self._scope_resolver.evaluate_all(paths, target_scope, allow_hermes_home=allow_home).relevant
+        return self._scope_resolver.evaluate(paths, target_scope, allow_hermes_home=allow_home).relevant
 
     def start_turn(self, *, user_message: str, session_id: str = "", turn_id: str = "",
                    parent_session_id: str = "", task_intent: Any = None,
@@ -2297,7 +2306,10 @@ class NervousSystem:
                 req_paths_for_wt = state.requested_paths
                 scope_for_obs = state.target_scope
                 report_only_obs = state.report_only_review
-                if _is_execute_code(tool_name) and raw_call_id:
+                if raw_call_id and (
+                    _is_execute_code(tool_name)
+                    or str(tool_name or "").strip().lower().rsplit(":", 1)[-1] in {"terminal", "skill_manage"}
+                ):
                     pending_digest_map = state.pending_digests.pop(raw_call_id, None)
             raw_result_value = kwargs.get("result") if kwargs.get("result") is not None else result
             exec_semantics = None
@@ -2310,17 +2322,72 @@ class NervousSystem:
                 )
                 if exec_semantics.is_mutation:
                     eval_fn = self._scope_resolver.evaluate_all if report_only_obs else self._scope_resolver.evaluate
+                    allow_exec_home = is_hermes_self_management_mutation(tool_name, args)
                     exec_mut_relevant = bool(
                         exec_semantics.mutated_paths
-                        and eval_fn(exec_semantics.mutated_paths, scope_for_obs).relevant
+                        and eval_fn(
+                            exec_semantics.mutated_paths, scope_for_obs, allow_hermes_home=allow_exec_home,
+                        ).relevant
                     )
+            selected_obs_tool = str(tool_name or "").strip().lower().rsplit(":", 1)[-1]
+            obs_guard_kind = _guard_kind(tool_name, args) if exec_semantics is None else ""
             direct_mut_relevant = (
                 self._is_mutation_relevant(
                     tool_name, args, scope_for_obs, req_paths_for_wt, strict_all_paths=report_only_obs
                 )
-                if exec_semantics is None and _guard_kind(tool_name, args) == "mutation"
+                if exec_semantics is None and obs_guard_kind == "mutation"
                 else False
             )
+            # Pre-compute direct CLI / skill_manage mutation success & verified paths outside self._lock.
+            direct_mut_succeeded = False
+            verified_direct_paths: tuple[str, ...] = ()
+            if exec_semantics is None and obs_guard_kind == "mutation":
+                if selected_obs_tool == "terminal":
+                    direct_mut_succeeded = (not is_failure) and terminal_command_succeeded(
+                        status=status,
+                        result=raw_result_value,
+                        error_message=error_message,
+                        exit_code=exit_code,
+                    )
+                elif selected_obs_tool == "skill_manage":
+                    skill_env: dict[str, Any] = {}
+                    if isinstance(raw_result_value, dict):
+                        skill_env = raw_result_value
+                    elif isinstance(raw_result_value, str) and raw_result_value.strip().startswith("{"):
+                        try:
+                            parsed_env = json.loads(raw_result_value)
+                            if isinstance(parsed_env, dict):
+                                skill_env = parsed_env
+                        except ValueError:
+                            pass
+                    direct_mut_succeeded = (
+                        (not is_failure)
+                        and status.lower() in {"ok", "success", "passed"}
+                        and skill_env.get("success") is not False
+                        and not skill_env.get("error")
+                    )
+                else:
+                    direct_mut_succeeded = (not is_failure) and status.lower() in {"ok", "success", "passed"}
+                if direct_mut_succeeded and direct_mut_relevant and selected_obs_tool in {"terminal", "skill_manage"}:
+                    cand_paths = mutation_paths(tool_name, args)
+                    after_digests = file_digests(cand_paths) if cand_paths else {}
+                    before_digests = pending_digest_map or {}
+                    staged_ok = False
+                    if selected_obs_tool == "skill_manage":
+                        if isinstance(raw_result_value, dict):
+                            staged_ok = raw_result_value.get("success") is True and raw_result_value.get("staged") is True
+                        elif isinstance(raw_result_value, str) and raw_result_value.strip().startswith("{"):
+                            try:
+                                p_env = json.loads(raw_result_value)
+                                staged_ok = isinstance(p_env, dict) and p_env.get("success") is True and p_env.get("staged") is True
+                            except ValueError:
+                                pass
+                    verified_list: list[str] = []
+                    for mp in cand_paths:
+                        digest_changed = mp in before_digests and after_digests.get(mp, "") != before_digests.get(mp, "")
+                        if digest_changed or after_digests.get(mp, "") != "" or staged_ok:
+                            verified_list.append(mp)
+                    verified_direct_paths = tuple(verified_list)
             worktree_transition = None
             wt_scope_ok = True
             if pending_snapshot is not None:
@@ -2371,6 +2438,7 @@ class NervousSystem:
                             state.progress.relevant_mutation_attempts += 1
                             if not is_failure:
                                 state.progress.successful_relevant_mutations += 1
+                                self._record_verified_paths_locked(state, exec_semantics.mutated_paths)
                             if state.active_control is not None and state.active_control.source == "local-progress-stall":
                                 self._metrics["controls_followed"] += 1
                                 self._record_control_lifecycle(
@@ -2387,18 +2455,23 @@ class NervousSystem:
                         elif exec_semantics.exit_code not in (None, 0) or is_failure:
                             verification_disproved = True
                 elif kind == "mutation":
+                    deferred_cli_or_skill = selected_obs_tool in {"terminal", "skill_manage"}
                     state.progress.mutation_attempts += 1
                     if (
                         state.required_outputs
-                        and not is_failure
-                        and status.lower() in {"ok", "success", "passed"}
+                        and direct_mut_succeeded
                         and (not state.report_only_review or direct_mut_relevant)
                     ):
                         update_output_evidence(state.progress.produced_outputs, state.required_outputs, tool_name, args)
                     if (state.task_intent_disposition != "trusted" or state.change_required) and direct_mut_relevant:
-                        state.progress.relevant_mutation_attempts += 1
-                        if not is_failure and status.lower() in {"ok", "success", "passed"}:
+                        if not deferred_cli_or_skill or direct_mut_succeeded:
+                            state.progress.relevant_mutation_attempts += 1
+                        elif deferred_cli_or_skill:
+                            state.progress.unverified_dynamic_attempts += 1
+                        if direct_mut_succeeded:
                             state.progress.successful_relevant_mutations += 1
+                            if verified_direct_paths:
+                                self._record_verified_paths_locked(state, verified_direct_paths)
                             if state.active_control is not None and state.active_control.source == "local-progress-stall":
                                 self._metrics["controls_followed"] += 1
                                 self._record_control_lifecycle(
@@ -2414,10 +2487,7 @@ class NervousSystem:
                         state.progress.relevant_mutation_attempts += 1
                         state.progress.successful_relevant_mutations += 1
                         state.progress.unverified_worktree_attempts_under_stall = 0
-                        for vp in worktree_transition.verified_paths:
-                            if len(state.progress.verified_worktree_paths) >= MAX_VERIFIED_WORKTREE_PATHS:
-                                break
-                            state.progress.verified_worktree_paths.add(vp)
+                        self._record_verified_paths_locked(state, worktree_transition.verified_paths)
                         if state.required_outputs and worktree_transition.non_deleted_paths:
                             for target in state.required_outputs:
                                 if changed_paths_relevant(worktree_transition.non_deleted_paths, (target,)):
@@ -2702,6 +2772,7 @@ class NervousSystem:
                 ),
             }
         worktree_snapshot: WorktreeSnapshot | None = None
+        selected_pre_tool = str(tool_name or "").strip().lower().rsplit(":", 1)[-1]
         if _is_execute_code(tool_name):
             # Stage 1: snapshot candidate digests so Stage 2 can prove a real write.
             pre_exec = classify_pre_call(tool_name, args)
@@ -2711,6 +2782,15 @@ class NervousSystem:
             call_key = str(raw_call_id) if isinstance(raw_call_id, str) and raw_call_id else ""
             if call_key and candidates:
                 digests = file_digests(candidates)
+                with self._lock:
+                    if len(state.pending_digests) >= 64:
+                        state.pending_digests.pop(next(iter(state.pending_digests)))
+                    state.pending_digests[call_key] = digests
+        elif selected_pre_tool in {"terminal", "skill_manage"} and _guard_kind(tool_name, args) == "mutation":
+            cli_candidates = mutation_paths(tool_name, args)
+            call_key = str(raw_call_id) if isinstance(raw_call_id, str) and raw_call_id else ""
+            if call_key and cli_candidates:
+                digests = file_digests(cli_candidates)
                 with self._lock:
                     if len(state.pending_digests) >= 64:
                         state.pending_digests.pop(next(iter(state.pending_digests)))
@@ -2803,11 +2883,14 @@ class NervousSystem:
         )
         pre_exec_obj = classify_pre_call(tool_name, args) if _is_execute_code(tool_name) else None
         pre_exec_eval_fn = self._scope_resolver.evaluate_all if report_only_pre else self._scope_resolver.evaluate
+        allow_pre_exec_home = is_hermes_self_management_mutation(tool_name, args) if pre_exec_obj is not None else False
         pre_exec_static_relevant = (
             bool(pre_exec_obj and pre_exec_obj.is_mutation)
             and (
                 bool(pre_exec_obj.mutated_paths)
-                and pre_exec_eval_fn(pre_exec_obj.mutated_paths, scope_for_pre).relevant
+                and pre_exec_eval_fn(
+                    pre_exec_obj.mutated_paths, scope_for_pre, allow_hermes_home=allow_pre_exec_home,
+                ).relevant
             )
         )
         if report_only_pre:
@@ -2890,6 +2973,15 @@ class NervousSystem:
                         and dynamic_admission_allowed(state.progress.unverified_dynamic_attempts)
                     )
                     mutation = pre_exec_obj.is_mutation or exec_admit
+                elif selected_pre_tool in {"terminal", "skill_manage"} and pre_is_mutation:
+                    # CLI / skill_manage mutations admit under stall only when scope-relevant (without
+                    # clearing active_control until observe_tool_call confirms exit_code==0 / success!=False);
+                    # out-of-scope or escalated CLI mutations stay blocked under stall.
+                    relevant_mutation = False
+                    exec_admit = pre_relevant_mutation and dynamic_admission_allowed(
+                        state.progress.unverified_dynamic_attempts
+                    )
+                    mutation = False
                 if not directive.delivered:
                     directive.delivered = True
                     self._metrics["controls_delivered"] += 1
@@ -3776,7 +3868,16 @@ class NervousSystem:
         if effective_present:
             if (scope_for_comp.authorized_roots or report_only_comp) and effective_changed_paths:
                 comp_eval = self._scope_resolver.evaluate_all if report_only_comp else self._scope_resolver.evaluate
-                relevant_persisted = comp_eval(effective_changed_paths, scope_for_comp).relevant
+                if report_only_comp:
+                    relevant_persisted = comp_eval(effective_changed_paths, scope_for_comp).relevant
+                else:
+                    relevant_persisted = (
+                        bool(changed_paths and comp_eval(changed_paths, scope_for_comp).relevant)
+                        or bool(
+                            verified_wt_paths
+                            and comp_eval(verified_wt_paths, scope_for_comp, allow_hermes_home=True).relevant
+                        )
+                    )
             else:
                 relevant_persisted = changed_paths_relevant(effective_changed_paths, req_paths)
         else:

@@ -19,6 +19,12 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
+from .hermes_cli_mutations import (
+    hermes_cli_mutation_paths as _hermes_cli_mutation_paths_impl,
+    resolve_hermes_home,
+    skill_manage_mutation_paths as _skill_manage_mutation_paths_impl,
+)
+
 # CHANGE_REQUIRED_RE matches a bare change verb anywhere in the text. That is too
 # loose: the same word is a verb ("update the config") or a noun ("after the
 # configuration update"), and treating a noun as an instruction makes the
@@ -116,7 +122,7 @@ TOOL_ALIASES: dict[str, frozenset[str]] = {
     "mutation": frozenset({
         "write_file", "edit_file", "patch", "patch_file", "apply_patch", "replace_file",
         "create_file", "delete_file", "move_file", "rename_file", "fs_write", "fs_replace",
-        "write", "edit", "kanban_create", "kanban_link", "kanban_complete",
+        "write", "edit", "skill_manage", "kanban_create", "kanban_link", "kanban_complete",
         "crew_card_create", "crew_plan", "crew_plan_split", "crew_review_handoff",
     }),
     "read": frozenset({"read_file", "fs_read", "cat", "open_file"}),
@@ -737,6 +743,24 @@ def report_only_review_message(user_message: str) -> bool:
     return True
 
 
+_EXPLICIT_FILE_LEAD_RE = re.compile(
+    r"(?:file|path|filename|target|named)\s+[`\\\"']?$",
+    re.IGNORECASE,
+)
+_VERSIONED_IDENTIFIER_BASENAME_RE = re.compile(
+    r"[A-Za-z][A-Za-z0-9._-]*?(?:[-_v]|(?<=[A-Za-z]))\d+(?:\.\d+)+(?:[-_]?\d*(?:\.\d+)?[bBmMkK])?"
+)
+
+
+def _has_explicit_file_lead(cleaned: str, start: int, raw_norm_slashes: str) -> bool:
+    lead = cleaned[max(0, start - 40):start]
+    return bool(
+        raw_norm_slashes.startswith("./")
+        or lead.endswith("./")
+        or _EXPLICIT_FILE_LEAD_RE.search(lead)
+    )
+
+
 def requested_paths(user_message: str, *, produced_only: bool = False) -> tuple[str, ...]:
     cleaned = _strip_skill_wrapper(user_message)
     continuation = False
@@ -797,13 +821,18 @@ def requested_paths(user_message: str, *, produced_only: bool = False) -> tuple[
         raw = match.group(1)
         if re.fullmatch(r"v?\d+(?:\.\d+)+", raw, flags=re.IGNORECASE):
             continue
+        raw_norm_slashes = raw.replace("\\", "/")
         # Numeric ranges such as Python 3.10-3.14 are not requested files.
         # Retain explicit files, including ./3.10-3.14 or "file 3.10-3.14".
         if re.fullmatch(r"\d+(?:\.\d+)+-\d+(?:\.\d+)+", raw):
-            lead = cleaned[max(0, match.start(1) - 40):match.start(1)]
-            if not (lead.endswith("./") or re.search(
-                r"(?:file|path|filename|target|named)\s+[`\\\"']?$", lead, re.IGNORECASE
-            )):
+            if not _has_explicit_file_lead(cleaned, match.start(1), raw_norm_slashes):
+                continue
+        # Slash-qualified or hyphenated versioned model/release tokens (e.g.
+        # openrouter/google/veo-3.1, anthropic/claude-3.7, qwen/qwen2.5-1.5b)
+        # end in multi-part numeric version/parameter tokens rather than file extensions.
+        raw_basename = raw_norm_slashes.rsplit("/", 1)[-1]
+        if _VERSIONED_IDENTIFIER_BASENAME_RE.fullmatch(raw_basename):
+            if not _has_explicit_file_lead(cleaned, match.start(1), raw_norm_slashes):
                 continue
         path = _normalize_path(raw)
         # Assignments often abbreviate file lists as gate.py/risk.py. Treat
@@ -882,16 +911,29 @@ def _strip_subshell_parens(command: str) -> str:
     return "".join(out)
 
 
+def _normalize_windows_shell_paths(command: str) -> str:
+    """Convert unquoted Windows drive and ``.\\`` relative backslashes before POSIX ``shlex``."""
+    command = re.sub(
+        r"(?<![\w/])[A-Za-z]:\\[^\s'\";&|]+",
+        lambda m: re.sub(r"\\(?=[\w.@-])", "/", m.group()),
+        command,
+    )
+    return re.sub(
+        r"(?:^|(?<=[\s=]))\.\\[^\s'\";&|]+",
+        lambda m: re.sub(r"\\(?=[\w.@-])", "/", m.group()),
+        command,
+    )
+
+
 def _shell_segments(command: str) -> list[str]:
     """Split command string into shell segments using shlex for proper quote and escape handling."""
     # Unwrap unquoted subshell grouping `( ... )` before splitting so leading/trailing
     # parens never mask mutations (`(rm -rf foo && pytest)`) or runner names (`(pytest -q)`).
     command = _strip_subshell_parens(command)
     # Split actual shell separators, never separators embedded in quoted code.
-    # Preserve drive-qualified path separators before POSIX shlex consumes them.
+    # Preserve drive-qualified and relative Windows path separators before POSIX shlex consumes them.
     # Never rewrite escaped whitespace, shell operators or quotes.
-    command = re.sub(r"(?<!\S)[A-Za-z]:\\[^\s'\";&|]+",
-                     lambda m: re.sub(r"\\(?=[\w.@-])", "/", m.group()), command)
+    command = _normalize_windows_shell_paths(command)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
     lexer.whitespace = " \t\r\n"
     lexer.whitespace_split = True
@@ -1099,6 +1141,8 @@ def tool_kind(tool_name: str, args: dict[str, Any] | None = None) -> str:
     # qualified Windows pytest executable before splitting it.
     if _WINDOWS_PYTEST_RE.search(command):
         return "test"
+    if _hermes_cli_mutation_paths(command):
+        return "mutation"
     for segment in _shell_segments(command):
         segment = _strip_command_prefix(segment)
         if _release_segment(segment):
@@ -1327,11 +1371,7 @@ def _open_has_nonliteral_mode(node: ast.Call) -> bool:
 def _shell_pipeline_stages(command: str) -> list[list[str]] | None:
     """Split ``command`` into pipeline/chain stages (including ``|``) with original case preserved."""
     command = _strip_subshell_parens(command)
-    command = re.sub(
-        r"(?<!\S)[A-Za-z]:\\[^\s'\";&|]+",
-        lambda m: re.sub(r"\\(?=[\w.@-])", "/", m.group()),
-        command,
-    )
+    command = _normalize_windows_shell_paths(command)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
     lexer.whitespace = " \t\r\n"
     lexer.whitespace_split = True
@@ -1562,11 +1602,43 @@ def _shell_command_invokes_inline_code(command: str, _depth: int = 0) -> bool:
     return False
 
 
+def _hermes_cli_mutation_paths(command: str) -> tuple[str, ...]:
+    return _hermes_cli_mutation_paths_impl(
+        command,
+        split_stages_fn=_shell_pipeline_stages,
+        unwrap_argv_fn=_unwrap_stage_argv,
+        normalize_path_fn=_normalize_path,
+    )
+
+
+def _skill_manage_mutation_paths(args: dict[str, Any] | None) -> tuple[str, ...]:
+    return _skill_manage_mutation_paths_impl(args, normalize_path_fn=_normalize_path)
+
+
+def is_hermes_self_management_mutation(tool_name: str, args: dict[str, Any] | None = None) -> bool:
+    """True only for dedicated Hermes CLI config/plugin/MCP/skill mutations or ``skill_manage``."""
+    selected = str(tool_name or "").strip().lower().split(":")[-1]
+    if selected == "skill_manage":
+        return bool(_skill_manage_mutation_paths(args))
+    if selected == "terminal":
+        return bool(_hermes_cli_mutation_paths(str((args or {}).get("command") or "")))
+    if selected == "execute_code":
+        code = str((args or {}).get("code") or "")
+        try:
+            tree = ast.parse(code)
+        except (SyntaxError, ValueError):
+            return False
+        return any(bool(_hermes_cli_mutation_paths(cmd)) for cmd in _resolve_shell_commands(tree))
+    return False
+
+
 def _shell_command_mutates(command: str, _depth: int = 0) -> bool:
     """True when any segment or pipeline stage of ``command`` performs a write, deletion, or release action."""
     if _depth > 4:
         return False
     if is_release_action("terminal", {"command": command}):
+        return True
+    if _hermes_cli_mutation_paths(command):
         return True
     candidates = list(_shell_segments(command))
     stages = _shell_pipeline_stages(command)
@@ -2191,10 +2263,22 @@ def _analyze_execute_code_static(args: dict[str, Any] | None) -> tuple[ToolSeman
         inline_code = _shell_command_invokes_inline_code(cand)
         if inline_code:
             dynamic = True
-        if _shell_command_mutates(cand) or tool_kind("terminal", {"command": cand}) == "mutation":
-            shell_mutation = True
-        elif not inline_code and tool_kind("terminal", {"command": cand}) == "test" and not test_result_masked(cand):
-            saw_shell_test = True
+        cli_mut_paths = _hermes_cli_mutation_paths(cand)
+        if cli_mut_paths:
+            is_mutation = True
+            for cp in cli_mut_paths:
+                _add_literal_path(cp)
+        for seg in _shell_segments(cand):
+            norm_seg = _strip_command_prefix(seg)
+            if not _hermes_cli_mutation_paths(seg) and (
+                _release_segment(norm_seg)
+                or any(norm_seg == p.strip() or norm_seg.startswith(p) for p in TERMINAL_MUTATION_PREFIXES)
+                or any(norm_seg == p or norm_seg.startswith(p + " ") for p in _SHELL_EXTRA_MUTATION_PREFIXES)
+                or (">" in norm_seg and not any(op in norm_seg for op in (">=", "2>", "&>")))
+            ):
+                shell_mutation = True
+            elif not inline_code and tool_kind("terminal", {"command": seg}) == "test" and not test_result_masked(seg):
+                saw_shell_test = True
 
     clean_test_runner = (
         (saw_shell_test or saw_python_test_runner)
@@ -2400,6 +2484,10 @@ def mutation_paths(tool_name: str, args: dict[str, Any] | None = None) -> tuple[
     selected = str(tool_name or "").strip().lower().split(":")[-1]
     if selected == "execute_code":
         return _execute_code_static(args).mutated_paths
+    if selected == "terminal":
+        return _hermes_cli_mutation_paths(str(args.get("command") or ""))
+    if selected == "skill_manage":
+        return _skill_manage_mutation_paths(args)
     paths: list[str] = []
     for key in ("path", "file", "file_path", "destination", "dest", "source"):
         value = args.get(key)
